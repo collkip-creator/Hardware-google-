@@ -1,0 +1,5 @@
+{
+  "name": "Hardware Retail Management System",
+  "description": "Counter point-of-sale, hardware inventory ledger, offline staff access, and synchronization outbox.",
+  "requestFramePermissions": []
+}

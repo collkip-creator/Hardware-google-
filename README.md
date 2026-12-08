@@ -1,11 +1,19 @@
-<div align="center">
+# Hardware Retail Management System
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+Source repository for the Hardware Retail Management System.
 
-  <h1>Built with AI Studio</h2>
+The existing AppDeploy application is the functional baseline. The desktop migration will preserve the current retail workflows while introducing a Tauri Windows shell, local SQLite storage, offline staff authentication, and a controlled synchronisation layer in incremental phases.
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+The AppDeploy-hosted owner/licensing portal remains separate from the customer-facing Windows desktop application.
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+## Migration status
 
-</div>
+- [x] Repository initialised
+- [ ] Existing AppDeploy source imported
+- [ ] Tauri desktop shell
+- [ ] SQLite local data layer
+- [ ] Offline staff authentication
+- [ ] Synchronisation/outbox
+- [ ] Windows installer and CI validation
+
+No production data or credentials should be committed to this repository.
