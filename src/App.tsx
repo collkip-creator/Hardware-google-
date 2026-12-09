@@ -13,6 +13,7 @@ import {
   Cloud,
   Database,
   HardDrive,
+  KeyRound,
   LayoutDashboard,
   LogOut,
   MapPin,
@@ -90,7 +91,8 @@ type Section =
   | 'purchasing'
   | 'customers'
   | 'accounting'
-  | 'sync';
+  | 'sync'
+  | 'licences';
 
 const roles = [
   'Business Owner',
@@ -163,6 +165,35 @@ function App() {
   const [lastSync, setLastSync] = useState<string | null>(null);
   const [desktopPairing, setDesktopPairing] = useState<{ code: string; expiresAt: string; ownerDevice: boolean } | null>(null);
   const [pairingLoading, setPairingLoading] = useState(false);
+  const [licenceSummary, setLicenceSummary] = useState<{ items: any[]; total: number; active: number; suspended: number }>({
+    items: [],
+    total: 0,
+    active: 0,
+    suspended: 0,
+  });
+  const [licenceForm, setLicenceForm] = useState({
+    businessName: '',
+    contactName: '',
+    contactEmail: '',
+    contactPhone: '',
+    plan: 'annual',
+    price: '12000',
+    currency: 'KES',
+    deviceLimit: '2',
+    branchLimit: '1',
+    expiresAt: '',
+  });
+  const [issuedLicenceKey, setIssuedLicenceKey] = useState<{
+    id: string;
+    licenceKey: string;
+    businessName: string;
+    plan: string;
+    expiresAt: string | null;
+    deviceLimit: number;
+    branchLimit: number;
+  } | null>(null);
+  const [licenceBusy, setLicenceBusy] = useState(false);
+  const [licenceEdits, setLicenceEdits] = useState<Record<string, { deviceLimit: string; branchLimit: string; expiresAt: string }>>({});
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [businessForm, setBusinessForm] = useState({
@@ -262,6 +293,19 @@ function App() {
         });
       }
       setLastSync(new Date().toISOString());
+      if (String(user?.email || '').trim().toLowerCase() === 'collkip@gmail.com') {
+        try {
+          const lic = await api.get('/api/software-owner/summary');
+          setLicenceSummary({
+            items: lic.data.items || [],
+            total: Number(lic.data.total || 0),
+            active: Number(lic.data.active || 0),
+            suspended: Number(lic.data.suspended || 0),
+          });
+        } catch {
+          // Non-owner sessions do not access software-owner licensing
+        }
+      }
     } catch (e: any) {
       setError(
         e?.response?.data?.error ||
@@ -277,7 +321,10 @@ function App() {
     if (user) loadWorkspace();
   }, [user]);
 
-  const nav = [
+  const isSoftwareOwner =
+    String(user?.email || '').trim().toLowerCase() === 'collkip@gmail.com';
+
+  const nav: Array<{ id: Section; label: string; icon: any }> = [
     { id: 'overview', label: 'Overview', icon: LayoutDashboard },
     { id: 'business', label: 'Business profile', icon: Building2 },
     { id: 'branches', label: 'Branches', icon: MapPin },
@@ -290,7 +337,10 @@ function App() {
     { id: 'customers', label: 'Customers', icon: Users },
     { id: 'accounting', label: 'Accounting', icon: Calculator },
     { id: 'sync', label: 'Connectivity', icon: ArrowDownUp },
-  ] as const;
+    ...(isSoftwareOwner
+      ? [{ id: 'licences' as const, label: 'Licences', icon: KeyRound }]
+      : []),
+  ];
 
 
   async function generateDesktopPairing() {
@@ -305,6 +355,74 @@ function App() {
       setError(e?.response?.data?.error || e.message || 'Could not generate a Windows pairing code.');
     } finally {
       setPairingLoading(false);
+    }
+  }
+
+  async function issueDesktopLicence(e: React.FormEvent) {
+    e.preventDefault();
+    setError('');
+    setNotice('');
+    setLicenceBusy(true);
+    try {
+      const result = await api.post('/api/software-owner/licences', {
+        businessName: licenceForm.businessName,
+        contactName: licenceForm.contactName,
+        contactEmail: licenceForm.contactEmail,
+        contactPhone: licenceForm.contactPhone,
+        plan: licenceForm.plan,
+        price: Number(licenceForm.price || 0),
+        currency: licenceForm.currency || 'KES',
+        deviceLimit: Number(licenceForm.deviceLimit || 1),
+        branchLimit: Number(licenceForm.branchLimit || 1),
+        expiresAt: licenceForm.expiresAt || undefined,
+      });
+      setIssuedLicenceKey(result.data);
+      setLicenceForm({
+        businessName: '',
+        contactName: '',
+        contactEmail: '',
+        contactPhone: '',
+        plan: 'annual',
+        price: '12000',
+        currency: 'KES',
+        deviceLimit: '2',
+        branchLimit: '1',
+        expiresAt: '',
+      });
+      setNotice('Desktop licence issued. Copy the key now—it cannot be retrieved later.');
+      await loadWorkspace();
+    } catch (err: any) {
+      setError(err?.response?.data?.error || err.message || 'Could not issue desktop licence.');
+    } finally {
+      setLicenceBusy(false);
+    }
+  }
+
+  async function updateDesktopLicence(
+    licence: any,
+    nextStatus?: 'active' | 'suspended' | 'revoked' | 'issued'
+  ) {
+    setError('');
+    setNotice('');
+    setLicenceBusy(true);
+    try {
+      const edits = licenceEdits[licence.id];
+      const payload: Record<string, any> = {};
+      if (nextStatus) payload.status = nextStatus;
+      if (edits) {
+        if (edits.deviceLimit !== '') payload.deviceLimit = Number(edits.deviceLimit);
+        if (edits.branchLimit !== '') payload.branchLimit = Number(edits.branchLimit);
+        if (edits.expiresAt !== undefined) {
+          payload.expiresAt = edits.expiresAt ? edits.expiresAt : null;
+        }
+      }
+      await api.patch('/api/software-owner/licences/' + licence.id, payload);
+      setNotice('Licence updated.');
+      await loadWorkspace();
+    } catch (err: any) {
+      setError(err?.response?.data?.error || err.message || 'Could not update licence.');
+    } finally {
+      setLicenceBusy(false);
     }
   }
 
@@ -1948,6 +2066,295 @@ function App() {
                   </div>
                 ))}
               </section>
+            </div>
+          )}
+
+          {section === 'licences' && isSoftwareOwner && (
+            <div className="space-y-6">
+              <div className="kpi-grid">
+                <div className="kpi-card">
+                  <span>TOTAL LICENCES</span>
+                  <strong>{licenceSummary.total}</strong>
+                  <small>Issued desktop licences</small>
+                </div>
+                <div className="kpi-card">
+                  <span>ACTIVE LICENCES</span>
+                  <strong>{licenceSummary.active}</strong>
+                  <small>Currently valid and usable</small>
+                </div>
+                <div className="kpi-card">
+                  <span>SUSPENDED</span>
+                  <strong>{licenceSummary.suspended}</strong>
+                  <small>Temporarily paused</small>
+                </div>
+                <div className="kpi-card">
+                  <span>ADMINISTRATOR</span>
+                  <strong>{user.email}</strong>
+                  <small>Collkip Software Owner</small>
+                </div>
+              </div>
+
+              <div className="two-column">
+                <section className="panel form-panel">
+                  <div className="panel-heading">
+                    <div>
+                      <h3>Issue Windows desktop licence</h3>
+                      <p>Generate a one-time activation key for a customer business.</p>
+                    </div>
+                  </div>
+                  <form onSubmit={issueDesktopLicence} className="form-grid">
+                    <Field
+                      label="Business name *"
+                      required
+                      value={licenceForm.businessName}
+                      onChange={v => setLicenceForm({ ...licenceForm, businessName: v })}
+                      placeholder="Rift Valley Hardware Ltd"
+                    />
+                    <Field
+                      label="Contact person *"
+                      required
+                      value={licenceForm.contactName}
+                      onChange={v => setLicenceForm({ ...licenceForm, contactName: v })}
+                      placeholder="Samuel Kamau"
+                    />
+                    <Field
+                      label="Contact email"
+                      type="email"
+                      value={licenceForm.contactEmail}
+                      onChange={v => setLicenceForm({ ...licenceForm, contactEmail: v })}
+                      placeholder="owner@business.co.ke"
+                    />
+                    <Field
+                      label="Contact phone"
+                      value={licenceForm.contactPhone}
+                      onChange={v => setLicenceForm({ ...licenceForm, contactPhone: v })}
+                      placeholder="+2547..."
+                    />
+                    <label className="field">
+                      <span>Plan *</span>
+                      <select
+                        value={licenceForm.plan}
+                        onChange={e => setLicenceForm({ ...licenceForm, plan: e.target.value })}
+                      >
+                        <option value="monthly">Monthly (30 days)</option>
+                        <option value="annual">Annual (365 days)</option>
+                        <option value="lifetime">Lifetime (no expiry)</option>
+                      </select>
+                    </label>
+                    <Field
+                      label="Price (KES)"
+                      type="number"
+                      value={licenceForm.price}
+                      onChange={v => setLicenceForm({ ...licenceForm, price: v })}
+                    />
+                    <Field
+                      label="Device limit (1–100) *"
+                      type="number"
+                      required
+                      value={licenceForm.deviceLimit}
+                      onChange={v => setLicenceForm({ ...licenceForm, deviceLimit: v })}
+                    />
+                    <Field
+                      label="Branch limit (1–100) *"
+                      type="number"
+                      required
+                      value={licenceForm.branchLimit}
+                      onChange={v => setLicenceForm({ ...licenceForm, branchLimit: v })}
+                    />
+                    <Field
+                      label="Custom expiry date (optional)"
+                      type="date"
+                      value={licenceForm.expiresAt}
+                      onChange={v => setLicenceForm({ ...licenceForm, expiresAt: v })}
+                    />
+                    <button
+                      className="primary-button full"
+                      type="submit"
+                      disabled={licenceBusy || !online}
+                    >
+                      <Plus size={16} /> {licenceBusy ? 'Issuing…' : 'Issue licence key'}
+                    </button>
+                  </form>
+
+                  {issuedLicenceKey && (
+                    <div className="pairing-code-result" style={{ marginTop: '1rem' }}>
+                      <span className="pairing-code-label">NEW LICENCE KEY (SAVE NOW)</span>
+                      <strong>{issuedLicenceKey.licenceKey}</strong>
+                      <p>
+                        {issuedLicenceKey.businessName} · {issuedLicenceKey.plan} ·{' '}
+                        {issuedLicenceKey.deviceLimit} device(s), {issuedLicenceKey.branchLimit} branch(es)
+                      </p>
+                      <small>
+                        {issuedLicenceKey.expiresAt
+                          ? 'Expires: ' + new Date(issuedLicenceKey.expiresAt).toLocaleDateString()
+                          : 'No expiry date'}
+                      </small>
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        onClick={() => {
+                          navigator.clipboard.writeText(issuedLicenceKey.licenceKey);
+                          setNotice('Licence key copied to clipboard.');
+                        }}
+                      >
+                        Copy licence key
+                      </button>
+                    </div>
+                  )}
+                </section>
+
+                <section className="panel">
+                  <div className="panel-heading">
+                    <div>
+                      <h3>Issued licences</h3>
+                      <p>Manage status, expiry, and device/branch limits for customer deployments.</p>
+                    </div>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={loadWorkspace}
+                      disabled={loading}
+                    >
+                      <RefreshCw size={15} /> Refresh
+                    </button>
+                  </div>
+
+                  {!licenceSummary.items.length ? (
+                    <EmptyState
+                      icon={<KeyRound size={20} />}
+                      title="No licences issued yet"
+                      text="Issue a Windows desktop licence key using the form to get started."
+                    />
+                  ) : (
+                    <div className="record-list">
+                      {licenceSummary.items.map((lic: any) => {
+                        const editState = licenceEdits[lic.id] || {
+                          deviceLimit: String(lic.deviceLimit ?? 1),
+                          branchLimit: String(lic.branchLimit ?? 1),
+                          expiresAt: lic.expiresAt ? String(lic.expiresAt).slice(0, 10) : '',
+                        };
+                        return (
+                          <div className="purchase-card" key={lic.id}>
+                            <div className="record-row">
+                              <div className="record-copy">
+                                <strong>{lic.businessName}</strong>
+                                <small>
+                                  {lic.contactName}
+                                  {lic.contactEmail ? ' · ' + lic.contactEmail : ''}
+                                  {lic.contactPhone ? ' · ' + lic.contactPhone : ''}
+                                </small>
+                                <small>
+                                  Plan: {lic.plan} · {lic.currency || 'KES'}{' '}
+                                  {Number(lic.price || 0).toLocaleString('en-KE')} ·{' '}
+                                  {lic.expiresAt
+                                    ? 'Expires ' + new Date(lic.expiresAt).toLocaleDateString()
+                                    : 'Lifetime'}
+                                </small>
+                              </div>
+                              <span
+                                className={
+                                  lic.status === 'active'
+                                    ? 'default-tag'
+                                    : 'pending-tag'
+                                }
+                              >
+                                {String(lic.status || 'issued').toUpperCase()}
+                              </span>
+                            </div>
+
+                            <div className="form-grid" style={{ marginTop: '0.75rem' }}>
+                              <label className="field">
+                                <span>Devices</span>
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={100}
+                                  value={editState.deviceLimit}
+                                  onChange={e =>
+                                    setLicenceEdits({
+                                      ...licenceEdits,
+                                      [lic.id]: { ...editState, deviceLimit: e.target.value },
+                                    })
+                                  }
+                                />
+                              </label>
+                              <label className="field">
+                                <span>Branches</span>
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={100}
+                                  value={editState.branchLimit}
+                                  onChange={e =>
+                                    setLicenceEdits({
+                                      ...licenceEdits,
+                                      [lic.id]: { ...editState, branchLimit: e.target.value },
+                                    })
+                                  }
+                                />
+                              </label>
+                              <label className="field">
+                                <span>Expiry</span>
+                                <input
+                                  type="date"
+                                  value={editState.expiresAt}
+                                  onChange={e =>
+                                    setLicenceEdits({
+                                      ...licenceEdits,
+                                      [lic.id]: { ...editState, expiresAt: e.target.value },
+                                    })
+                                  }
+                                />
+                              </label>
+                            </div>
+
+                            <div className="action-row" style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', marginTop: '0.75rem' }}>
+                              <button
+                                type="button"
+                                className="secondary-button"
+                                disabled={licenceBusy}
+                                onClick={() => updateDesktopLicence(lic)}
+                              >
+                                Save limits
+                              </button>
+                              {lic.status !== 'active' && (
+                                <button
+                                  type="button"
+                                  className="secondary-button"
+                                  disabled={licenceBusy}
+                                  onClick={() => updateDesktopLicence(lic, 'active')}
+                                >
+                                  Activate
+                                </button>
+                              )}
+                              {lic.status !== 'suspended' && (
+                                <button
+                                  type="button"
+                                  className="secondary-button"
+                                  disabled={licenceBusy}
+                                  onClick={() => updateDesktopLicence(lic, 'suspended')}
+                                >
+                                  Suspend
+                                </button>
+                              )}
+                              {lic.status !== 'revoked' && (
+                                <button
+                                  type="button"
+                                  className="secondary-button"
+                                  disabled={licenceBusy}
+                                  onClick={() => updateDesktopLicence(lic, 'revoked')}
+                                >
+                                  Revoke
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </section>
+              </div>
             </div>
           )}
           <footer className="page-footer">
