@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 
 type Session = { staffId:string; role:string; branchId:string|null };
 type Branch = { id:string; name:string; code?:string|null };
-type Product = { id:string; name:string; sku:string; unit:string };
+type Product = { id:string; name:string; sku:string; unit:string; buyingPrice:number };
 type Stock = { productId:string; branchId:string; quantity:number };
 type Valuation = { productId:string; branchId:string; averageUnitCost:number; stockValue:number };
 type Level = { productId:string; branchId:string; minimumQuantity:number; maximumQuantity:number|null };

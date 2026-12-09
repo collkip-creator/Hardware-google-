@@ -641,6 +641,30 @@ export const handler = router({
       return json({ code, expiresAt, ownerDevice: false });
     },
   ],
+  'POST /api/desktop/pairings': [
+    requireAuth(),
+    async ctx => {
+      const userId = ctx.user!.userId;
+      const devices = await listOwned(userId, 'desktop_devices');
+      const activeDevices = devices.filter((item: any) => item.status === 'active');
+      const ownerDevice = activeDevices.length === 0;
+      const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 90000000 + 10000000);
+      const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+      const record = {
+        userId,
+        codeHash: await sha256(code),
+        createdAt: new Date().toISOString(),
+        expiresAt,
+        claimedAt: null,
+        status: 'pending',
+        ownerDevice,
+        createdByUserId: userId,
+      };
+      const [id] = await db.add(desktopPairingTable, [record]);
+      if (!id) return error('A pairing code could not be created. Please try again.', 500);
+      return json({ code, expiresAt, ownerDevice }, 201);
+    },
+  ],
   'POST /api/desktop/pairings/claim': [
     async ctx => {
       const body = (ctx.body || {}) as Record<string, unknown>;
@@ -1420,6 +1444,74 @@ export const handler = router({
       return json({ member: saved }, 201);
     },
   ],
+  'PUT /api/team/:id/discount-pin': [
+    requireAuth(),
+    async ctx => {
+      const userId = ctx.user!.userId;
+      const body = (ctx.body || {}) as Record<string, unknown>;
+      const pin = textField(body.pin, 64);
+      const limit = Number(body.discountLimitPercent);
+      if (!/^\d{6}$/.test(pin)) return error('Enter a six-digit manager approval PIN.', 400);
+      if (!Number.isFinite(limit) || limit <= 0 || limit > 100)
+        return error('Set a discount limit greater than 0% and no more than 100%.', 400);
+      const team = await listOwned(userId, 'team');
+      const member = team.find((item: any) => item.id === ctx.params.id);
+      if (!member) return error('Staff member not found.', 404);
+      const roundedLimit = Math.round(limit * 100) / 100;
+      const salt = randomHex(16);
+      const iterations = 310000;
+      const pinHash = await discountPinHash(pin, salt, iterations);
+      const now = new Date().toISOString();
+      const records = await listOwned(userId, 'discount_manager_credentials');
+      const current = records.find((item: any) => item.managerStaffId === member.id);
+      const credRecord = {
+        managerStaffId: member.id,
+        managerName: textField(member.name, 120),
+        role: textField(member.role, 80) || 'Branch Manager',
+        discountLimitPercent: roundedLimit,
+        salt,
+        pinHash,
+        iterations,
+        active: true,
+        updatedAt: now,
+      };
+      if (current) {
+        await db.update(table(userId, 'discount_manager_credentials'), [
+          { id: current.id, record: { ...current, ...credRecord } },
+        ]);
+      } else {
+        await addOwned(userId, 'discount_manager_credentials', credRecord);
+      }
+      await db.update(table(userId, 'team'), [
+        {
+          id: member.id,
+          record: {
+            ...member,
+            discountPinConfigured: true,
+            discountLimitPercent: roundedLimit,
+            updatedAt: now,
+          },
+        },
+      ]);
+      await addOwned(userId, 'audit_logs', {
+        action: 'DISCOUNT_MANAGER_CONFIGURED',
+        entityType: 'STAFF_ACCOUNT',
+        entityId: member.id,
+        managerName: credRecord.managerName,
+        discountLimitPercent: roundedLimit,
+        createdAt: now,
+      });
+      return json({
+        manager: {
+          id: member.id,
+          name: credRecord.managerName,
+          role: credRecord.role,
+          discountPinConfigured: true,
+          discountLimitPercent: roundedLimit,
+        },
+      });
+    },
+  ],
 
 
   'GET /api/master-catalogue/current': [
@@ -1751,15 +1843,18 @@ export const handler = router({
       const approval = body.discountApproval || {};
       let verifiedApproval: any = null;
       if (hasDiscount) {
-        const managerStaffId = textField(approval.managerStaffId, 120);
+        const managerStaffId = textField(approval.managerStaffId || approval.managerId, 120);
         const pin = textField(approval.pin, 64);
         const reason = textField(approval.reason, 300);
-        if (!managerStaffId || pin.length < 8 || !reason) return error('Discounted sales require an active manager account, approval PIN and reason.', 400);
-        const staff = await getSyncedStaff(userId);
-        const manager = staff.find((item: any) => item.profile?.id === managerStaffId &&
+        if (!managerStaffId || pin.length < 6 || !reason) return error('Discounted sales require an active manager account, approval PIN and reason.', 400);
+        const syncedStaff = await getSyncedStaff(userId);
+        const syncedManager = syncedStaff.find((item: any) => item.profile?.id === managerStaffId &&
           ['Manager', 'Business Owner'].includes(item.profile?.role) && item.profile?.status !== 'inactive' &&
           item.account?.status !== 'inactive' && item.account?.mustChangePassword !== true);
-        if (!manager) return error('The selected manager account is inactive or has not completed first-time password setup.', 403);
+        const webTeam = await listOwned(userId, 'team');
+        const webManager = webTeam.find((item: any) => item.id === managerStaffId &&
+          ['Branch Manager', 'Manager', 'Business Owner'].includes(item.role));
+        if (!syncedManager && !webManager) return error('The selected manager account is inactive or has not completed first-time password setup.', 403);
         const credentials = await listOwned(userId, 'discount_manager_credentials');
         const credential = credentials.find((item: any) => item.managerStaffId === managerStaffId && item.active !== false);
         if (!credential) return error('This manager has not been configured for discount approval by the Business Owner.', 403);
@@ -1775,8 +1870,12 @@ export const handler = router({
         const limit = Number(credential.discountLimitPercent || 0);
         const requestedMaximum = Math.max(...saleItems.map(item => Number(item.discountPercent || 0)));
         if (requestedMaximum > limit + 0.000001) return error('This manager can approve discounts up to ' + limit + '%. The requested discount is ' + requestedMaximum + '%.', 403);
-        verifiedApproval = { managerStaffId, managerName: textField(manager.profile.displayName || manager.account.username, 120),
-          managerRole: manager.profile.role, discountLimitPercent: limit, reason, verifiedAt: new Date().toISOString() };
+        const managerName = syncedManager
+          ? textField(syncedManager.profile.displayName || syncedManager.account.username, 120)
+          : textField(webManager?.name, 120);
+        const managerRole = syncedManager ? syncedManager.profile.role : webManager?.role;
+        verifiedApproval = { managerStaffId, managerName,
+          managerRole, discountLimitPercent: limit, reason, verifiedAt: new Date().toISOString() };
       }
       if (!Array.isArray(body.payments) || !body.payments.length) return error('Enter at least one payment method.', 400);
       const payments = body.payments.map((p: any) => ({ method: textField(p.method, 20).toUpperCase(), amount: Number(p.amount), reference: textField(p.reference, 80) }));

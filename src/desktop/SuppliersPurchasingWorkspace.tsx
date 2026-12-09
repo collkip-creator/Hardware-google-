@@ -19,7 +19,6 @@ export default function SuppliersPurchasingWorkspace({session}:{session:Session}
   const [supplier,setSupplier]=useState(emptySupplier);
   const [editingSupplier,setEditingSupplier]=useState<string|null>(null);
   const [supplierSearch,setSupplierSearch]=useState('');
-  const [supplierBusy,setSupplierBusy]=useState(false);
   const [supplierId,setSupplierId]=useState('');
   const [branchId,setBranchId]=useState(session.branchId||'');
   const [warehouseId,setWarehouseId]=useState('');

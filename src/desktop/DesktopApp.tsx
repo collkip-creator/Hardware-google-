@@ -170,7 +170,7 @@ export default function DesktopApp() {
     setError(''); setNotice(''); setSyncing(true); setPairingResult(null);
     try {
       if (!navigator.onLine) throw new Error('Connect this computer to the internet to generate a pairing code.');
-      const result = await invoke<PairingCodeResult>('generate_desktop_pairing_code', { actorStaffId: session.staffId });
+      const result = await invoke<PairingCodeResult>('generate_desktop_pairing_code', { actorStaffId: session!.staffId });
       setPairingResult(result);
       setNotice('A one-time pairing code has been generated. It expires in 10 minutes.');
     } catch (e) { setError(String(e).replace(/^Error: /, '')); }

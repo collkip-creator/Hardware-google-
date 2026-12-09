@@ -16,7 +16,6 @@ import {
   LayoutDashboard,
   LogOut,
   MapPin,
-  Menu,
   Package,
   Plus,
   RefreshCw,
@@ -68,6 +67,8 @@ type Staff = {
   role: string;
   branchId: string;
   status: string;
+  discountPinConfigured?: boolean;
+  discountLimitPercent?: number;
 };
 
 type Product = {
