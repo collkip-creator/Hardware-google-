@@ -1,0 +1,677 @@
+{
+  "entities": {
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Trusted administrator marker document keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "role": { "type": "string", "enum": ["software_owner", "admin"], "maxLength": 32 },
+        "createdAt": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["email", "role", "createdAt"]
+    },
+    "DesktopLicence": {
+      "title": "DesktopLicence",
+      "description": "Issued and activated desktop software licences managed by the Collkip software owner.",
+      "type": "object",
+      "properties": {
+        "businessName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "contactName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "contactEmail": { "type": "string", "maxLength": 160 },
+        "contactPhone": { "type": "string", "maxLength": 50 },
+        "plan": { "type": "string", "enum": ["monthly", "annual", "lifetime"], "maxLength": 24 },
+        "price": { "type": "number" },
+        "currency": { "type": "string", "maxLength": 8 },
+        "deviceLimit": { "type": "integer" },
+        "branchLimit": { "type": "integer" },
+        "startsAt": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "expiresAt": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["issued", "active", "suspended", "revoked", "replaced"], "maxLength": 24 },
+        "keyHash": { "type": "string", "pattern": "^[a-f0-9]{64}$", "maxLength": 64 },
+        "businessUserId": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "primaryDeviceId": { "type": "string", "maxLength": 128 },
+        "activatedAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "createdBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["businessName", "contactName", "plan", "status", "keyHash", "deviceLimit", "branchLimit", "createdAt"]
+    },
+    "LicenceActivation": {
+      "title": "LicenceActivation",
+      "description": "Non-PII split licence activation and status document keyed by 64-hex SHA-256 of the licence key.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-f0-9]{64}$", "maxLength": 64 },
+        "licenceId": { "type": "string", "maxLength": 128 },
+        "businessName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "plan": { "type": "string", "enum": ["monthly", "annual", "lifetime"], "maxLength": 24 },
+        "deviceLimit": { "type": "integer" },
+        "branchLimit": { "type": "integer" },
+        "startsAt": { "type": "string", "maxLength": 64 },
+        "expiresAt": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["issued", "active", "suspended", "revoked", "replaced"], "maxLength": 24 },
+        "businessUserId": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "primaryDeviceId": { "type": "string", "maxLength": 128 },
+        "activatedAt": { "type": "string", "maxLength": 64 },
+        "replacedAt": { "type": "string", "maxLength": 64 },
+        "replacedByLicenceId": { "type": "string", "maxLength": 128 },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["id", "licenceId", "businessName", "plan", "deviceLimit", "branchLimit", "status", "createdAt", "updatedAt"]
+    },
+    "DesktopPairing": {
+      "title": "DesktopPairing",
+      "description": "One-time hashed 8-digit pairing codes for linking Windows desktop terminals.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "tenantId": { "type": "string", "pattern": "^[a-z0-9_\\-]+$", "maxLength": 128 },
+        "codeHash": { "type": "string", "pattern": "^[a-f0-9]{64}$", "maxLength": 64 },
+        "licenceId": { "type": "string", "maxLength": 128 },
+        "licenceKeyHash": { "type": "string", "pattern": "^[a-f0-9]{64}$", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "expiresAt": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "expiresAtTs": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "claimedAt": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["pending", "claimed"], "maxLength": 24 },
+        "ownerDevice": { "type": "boolean" },
+        "claimedDeviceId": { "type": "string", "maxLength": 128 },
+        "claimedByUid": { "type": "string", "maxLength": 128 },
+        "createdByUserId": { "type": "string", "maxLength": 128 },
+        "createdByDeviceId": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["userId", "tenantId", "codeHash", "status", "createdAt", "updatedAt", "expiresAt"]
+    },
+    "DesktopDeviceToken": {
+      "title": "DesktopDeviceToken",
+      "description": "Hashed bearer credentials for paired Windows desktop installations.",
+      "type": "object",
+      "properties": {
+        "tokenHash": { "type": "string", "pattern": "^[a-f0-9]{64}$", "maxLength": 64 },
+        "userId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "deviceId": { "type": "string", "maxLength": 128 },
+        "ownerDevice": { "type": "boolean" },
+        "licenceId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["active", "revoked"], "maxLength": 24 },
+        "createdAt": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "lastSeenAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["tokenHash", "userId", "deviceId", "status", "createdAt"]
+    },
+    "DesktopPairingAttempt": {
+      "title": "DesktopPairingAttempt",
+      "description": "Rate-limiting window counters keyed by hashed source IP.",
+      "type": "object",
+      "properties": {
+        "ipHash": { "type": "string", "pattern": "^[a-f0-9]{64}$", "maxLength": 64 },
+        "attempts": { "type": "integer" },
+        "windowStartedAt": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["ipHash", "attempts", "windowStartedAt"]
+    },
+    "MasterCatalogueRelease": {
+      "title": "MasterCatalogueRelease",
+      "description": "Versioned central hardware product catalogue release headers.",
+      "type": "object",
+      "properties": {
+        "version": { "type": "integer" },
+        "status": { "type": "string", "enum": ["DRAFT", "PUBLISHED", "FAILED"], "maxLength": 24 },
+        "itemCount": { "type": "integer" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "publishedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["version", "status", "itemCount", "createdBy", "createdAt"]
+    },
+    "MasterCatalogueItem": {
+      "title": "MasterCatalogueItem",
+      "description": "Individual master hardware product entry inside a published catalogue version.",
+      "type": "object",
+      "properties": {
+        "category": { "type": "string", "maxLength": 100 },
+        "productFamily": { "type": "string", "maxLength": 120 },
+        "name": { "type": "string", "maxLength": 160 },
+        "specification": { "type": "string", "maxLength": 160 },
+        "brand": { "type": "string", "maxLength": 100 },
+        "sku": { "type": "string", "maxLength": 60 },
+        "barcode": { "type": "string", "maxLength": 80 },
+        "stockUnit": { "type": "string", "maxLength": 40 },
+        "purchaseUnit": { "type": "string", "maxLength": 40 },
+        "conversionFactor": { "type": "number" },
+        "description": { "type": "string", "maxLength": 500 },
+        "releaseId": { "type": "string", "maxLength": 128 },
+        "version": { "type": "integer" },
+        "sortOrder": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["category", "name", "sku", "stockUnit", "version", "createdAt"]
+    },
+    "EntitySubscription": {
+      "title": "EntitySubscription",
+      "description": "Realtime entity subscription mapping.",
+      "type": "object",
+      "properties": {
+        "entity_type": { "type": "string", "maxLength": 80 },
+        "entity_id": { "type": "string", "maxLength": 128 },
+        "connection_id": { "type": "string", "maxLength": 128 },
+        "created_at": { "type": "integer" }
+      },
+      "required": ["entity_type", "entity_id", "connection_id", "created_at"]
+    },
+    "Business": {
+      "title": "Business",
+      "description": "Hardware business profile settings.",
+      "type": "object",
+      "properties": {
+        "ownerUserId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "tradingName": { "type": "string", "maxLength": 160 },
+        "kraPin": { "type": "string", "maxLength": 24 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "email": { "type": "string", "maxLength": 160 },
+        "address": { "type": "string", "maxLength": 240 },
+        "county": { "type": "string", "maxLength": 100 },
+        "town": { "type": "string", "maxLength": 100 },
+        "currency": { "type": "string", "maxLength": 8 },
+        "timezone": { "type": "string", "maxLength": 80 },
+        "taxStatus": { "type": "string", "maxLength": 80 },
+        "financialYearStart": { "type": "string", "maxLength": 10 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["ownerUserId", "name", "currency"]
+    },
+    "Branch": {
+      "title": "Branch",
+      "description": "Retail branch location.",
+      "type": "object",
+      "properties": {
+        "ownerUserId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 120 },
+        "code": { "type": "string", "maxLength": 32 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "address": { "type": "string", "maxLength": 240 },
+        "isDefault": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["ownerUserId", "name", "code"]
+    },
+    "Warehouse": {
+      "title": "Warehouse",
+      "description": "Storage warehouse or yard linked to a branch.",
+      "type": "object",
+      "properties": {
+        "ownerUserId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 120 },
+        "code": { "type": "string", "maxLength": 32 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "isDefault": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["ownerUserId", "name", "code", "branchId"]
+    },
+    "TeamMember": {
+      "title": "TeamMember",
+      "description": "Staff directory profile and discount approval status.",
+      "type": "object",
+      "properties": {
+        "ownerUserId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "maxLength": 160 },
+        "role": { "type": "string", "maxLength": 80 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "maxLength": 40 },
+        "discountPinConfigured": { "type": "boolean" },
+        "discountLimitPercent": { "type": "number" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["ownerUserId", "name", "email", "role"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Business catalogue product record.",
+      "type": "object",
+      "properties": {
+        "ownerUserId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 160 },
+        "category": { "type": "string", "maxLength": 100 },
+        "unit": { "type": "string", "maxLength": 40 },
+        "brand": { "type": "string", "maxLength": 100 },
+        "variant": { "type": "string", "maxLength": 100 },
+        "sku": { "type": "string", "maxLength": 60 },
+        "barcode": { "type": "string", "maxLength": 80 },
+        "purchaseUnit": { "type": "string", "maxLength": 40 },
+        "conversionFactor": { "type": "number" },
+        "buyingPrice": { "type": "number" },
+        "sellingPrice": { "type": "number" },
+        "reorderLevel": { "type": "number" },
+        "taxCategory": { "type": "string", "maxLength": 60 },
+        "active": { "type": "boolean" },
+        "source": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["ownerUserId", "name", "category", "unit"]
+    },
+    "StockMovement": {
+      "title": "StockMovement",
+      "description": "Immutable inventory ledger movement (RECEIPT, SALE, RETURN, ADJUSTMENT).",
+      "type": "object",
+      "properties": {
+        "ownerUserId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "type": { "type": "string", "enum": ["RECEIPT", "SALE", "RETURN", "ADJUSTMENT"], "maxLength": 24 },
+        "productId": { "type": "string", "maxLength": 128 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "warehouseId": { "type": "string", "maxLength": 128 },
+        "quantity": { "type": "number" },
+        "unitCost": { "type": "number" },
+        "totalCost": { "type": "number" },
+        "reference": { "type": "string", "maxLength": 100 },
+        "note": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["ownerUserId", "type", "productId", "branchId", "warehouseId", "quantity"]
+    },
+    "Sale": {
+      "title": "Sale",
+      "description": "POS sale receipt and payment breakdown.",
+      "type": "object",
+      "properties": {
+        "ownerUserId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "receiptNumber": { "type": "string", "maxLength": 80 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "warehouseId": { "type": "string", "maxLength": 128 },
+        "shiftId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "customerPhone": { "type": "string", "maxLength": 40 },
+        "items": { "type": "array" },
+        "payments": { "type": "array" },
+        "total": { "type": "number" },
+        "status": { "type": "string", "maxLength": 32 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["ownerUserId", "receiptNumber", "branchId", "warehouseId", "total", "status"]
+    },
+    "PosShift": {
+      "title": "PosShift",
+      "description": "Cashier shift float and end-of-shift reconciliation record.",
+      "type": "object",
+      "properties": {
+        "ownerUserId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "openingFloat": { "type": "number" },
+        "closingCash": { "type": "number" },
+        "closingMpesa": { "type": "number" },
+        "status": { "type": "string", "enum": ["OPEN", "CLOSED"], "maxLength": 16 },
+        "openedAt": { "type": "string", "maxLength": 64 },
+        "closedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["ownerUserId", "branchId", "openingFloat", "status", "openedAt"]
+    },
+    "SalesReturn": {
+      "title": "SalesReturn",
+      "description": "Customer return and refund settlement record.",
+      "type": "object",
+      "properties": {
+        "ownerUserId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "returnNumber": { "type": "string", "maxLength": 80 },
+        "saleId": { "type": "string", "maxLength": 128 },
+        "productId": { "type": "string", "maxLength": 128 },
+        "quantity": { "type": "number" },
+        "condition": { "type": "string", "enum": ["RESTOCK", "DAMAGED"], "maxLength": 20 },
+        "refundMethod": { "type": "string", "enum": ["CASH", "MPESA"], "maxLength": 20 },
+        "refundAmount": { "type": "number" },
+        "reason": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "enum": ["REFUND_DUE", "REFUNDED"], "maxLength": 24 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["ownerUserId", "returnNumber", "saleId", "productId", "quantity", "refundAmount", "status"]
+    },
+    "Supplier": {
+      "title": "Supplier",
+      "description": "Hardware supplier contact and KRA PIN record.",
+      "type": "object",
+      "properties": {
+        "ownerUserId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 160 },
+        "contactName": { "type": "string", "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "email": { "type": "string", "maxLength": 160 },
+        "kraPin": { "type": "string", "maxLength": 24 },
+        "address": { "type": "string", "maxLength": 240 },
+        "active": { "type": "boolean" }
+      },
+      "required": ["ownerUserId", "name"]
+    },
+    "Purchase": {
+      "title": "Purchase",
+      "description": "Supplier purchase order with goods receipt and payment tracking.",
+      "type": "object",
+      "properties": {
+        "ownerUserId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "orderNumber": { "type": "string", "maxLength": 80 },
+        "supplierId": { "type": "string", "maxLength": 128 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "warehouseId": { "type": "string", "maxLength": 128 },
+        "items": { "type": "array" },
+        "total": { "type": "number" },
+        "paidAmount": { "type": "number" },
+        "status": { "type": "string", "maxLength": 32 }
+      },
+      "required": ["ownerUserId", "orderNumber", "supplierId", "branchId", "warehouseId", "total", "status"]
+    },
+    "Customer": {
+      "title": "Customer",
+      "description": "Trade and retail customer record.",
+      "type": "object",
+      "properties": {
+        "ownerUserId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "email": { "type": "string", "maxLength": 160 },
+        "address": { "type": "string", "maxLength": 240 },
+        "kraPin": { "type": "string", "maxLength": 30 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "active": { "type": "boolean" }
+      },
+      "required": ["ownerUserId", "name", "phone"]
+    },
+    "AccountingAccount": {
+      "title": "AccountingAccount",
+      "description": "General ledger chart of accounts entry.",
+      "type": "object",
+      "properties": {
+        "ownerUserId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "code": { "type": "string", "maxLength": 20 },
+        "name": { "type": "string", "maxLength": 120 },
+        "type": { "type": "string", "enum": ["ASSET", "LIABILITY", "EQUITY", "INCOME", "EXPENSE"], "maxLength": 20 },
+        "group": { "type": "string", "maxLength": 80 },
+        "active": { "type": "boolean" },
+        "system": { "type": "boolean" }
+      },
+      "required": ["ownerUserId", "code", "name", "type"]
+    },
+    "JournalEntry": {
+      "title": "JournalEntry",
+      "description": "Balanced double-entry accounting journal.",
+      "type": "object",
+      "properties": {
+        "ownerUserId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "sourceType": { "type": "string", "maxLength": 40 },
+        "sourceId": { "type": "string", "maxLength": 128 },
+        "sourceKey": { "type": "string", "maxLength": 180 },
+        "reference": { "type": "string", "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 500 },
+        "date": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["POSTED"], "maxLength": 16 },
+        "totalDebit": { "type": "number" },
+        "totalCredit": { "type": "number" },
+        "lines": { "type": "array" }
+      },
+      "required": ["ownerUserId", "sourceType", "sourceKey", "status", "totalDebit", "totalCredit"]
+    },
+    "Expense": {
+      "title": "Expense",
+      "description": "Posted operating expense voucher.",
+      "type": "object",
+      "properties": {
+        "ownerUserId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "description": { "type": "string", "maxLength": 180 },
+        "amount": { "type": "number" },
+        "accountCode": { "type": "string", "maxLength": 10 },
+        "paymentMethod": { "type": "string", "enum": ["CASH", "MPESA", "BANK"], "maxLength": 20 },
+        "reference": { "type": "string", "maxLength": 100 },
+        "date": { "type": "string", "maxLength": 20 },
+        "status": { "type": "string", "enum": ["POSTED"], "maxLength": 16 }
+      },
+      "required": ["ownerUserId", "description", "amount", "accountCode", "paymentMethod", "status"]
+    },
+    "CashbookEntry": {
+      "title": "CashbookEntry",
+      "description": "Manual cashbook receipt or payment entry.",
+      "type": "object",
+      "properties": {
+        "ownerUserId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "direction": { "type": "string", "enum": ["RECEIPT", "PAYMENT"], "maxLength": 20 },
+        "description": { "type": "string", "maxLength": 180 },
+        "amount": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["CASH", "MPESA", "BANK"], "maxLength": 20 },
+        "accountCode": { "type": "string", "maxLength": 10 },
+        "reference": { "type": "string", "maxLength": 100 },
+        "date": { "type": "string", "maxLength": 20 }
+      },
+      "required": ["ownerUserId", "direction", "description", "amount", "paymentMethod", "accountCode"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable security and financial audit trail event.",
+      "type": "object",
+      "properties": {
+        "ownerUserId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "action": { "type": "string", "maxLength": 80 },
+        "entityType": { "type": "string", "maxLength": 60 },
+        "entityId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["ownerUserId", "action", "entityType", "createdAt"]
+    },
+    "DiscountManagerCredential": {
+      "title": "DiscountManagerCredential",
+      "description": "PBKDF2-hashed manager discount approval PIN configuration.",
+      "type": "object",
+      "properties": {
+        "ownerUserId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "managerStaffId": { "type": "string", "maxLength": 128 },
+        "managerName": { "type": "string", "maxLength": 120 },
+        "role": { "type": "string", "maxLength": 80 },
+        "discountLimitPercent": { "type": "number" },
+        "salt": { "type": "string", "maxLength": 64 },
+        "pinHash": { "type": "string", "maxLength": 128 },
+        "iterations": { "type": "integer" },
+        "active": { "type": "boolean" }
+      },
+      "required": ["ownerUserId", "managerStaffId", "salt", "pinHash", "iterations"]
+    },
+    "DiscountApprovalAttempt": {
+      "title": "DiscountApprovalAttempt",
+      "description": "Failed manager discount approval rate-limiting log.",
+      "type": "object",
+      "properties": {
+        "ownerUserId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "managerStaffId": { "type": "string", "maxLength": 128 },
+        "success": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["ownerUserId", "managerStaffId", "success", "createdAt"]
+    },
+    "PairedMember": {
+      "title": "PairedMember",
+      "description": "Authorized Google UID linked to a tenant via a claimed desktop pairing code.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "ownerUserId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "memberUid": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "deviceId": { "type": "string", "maxLength": 128 },
+        "pairingCodeHash": { "type": "string", "pattern": "^[a-f0-9]{64}$", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["active", "revoked"], "maxLength": 24 },
+        "createdAt": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["ownerUserId", "memberUid", "deviceId", "pairingCodeHash", "status", "createdAt", "updatedAt"]
+    },
+    "DesktopDevice": {
+      "title": "DesktopDevice",
+      "description": "Registered Windows desktop computer linked to a business.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "ownerUserId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "userId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "deviceId": { "type": "string", "maxLength": 128 },
+        "deviceName": { "type": "string", "maxLength": 120 },
+        "deviceType": { "type": "string", "maxLength": 60 },
+        "ownerDevice": { "type": "boolean" },
+        "licenceId": { "type": "string", "maxLength": 128 },
+        "licenceKeyHash": { "type": "string", "pattern": "^[a-f0-9]{64}$", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["active", "revoked"], "maxLength": 24 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "lastSeenAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["ownerUserId", "userId", "deviceId", "deviceName", "licenceId", "licenceKeyHash", "status", "createdAt", "updatedAt"]
+    },
+    "DesktopSyncState": {
+      "title": "DesktopSyncState",
+      "description": "Authoritative synchronised workspace snapshot shared with paired Windows terminals.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "ownerUserId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "revision": { "type": "integer" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedByDeviceId": { "type": "string", "maxLength": 128 },
+        "snapshot": { "type": "object" }
+      },
+      "required": ["ownerUserId", "revision", "createdAt", "updatedAt", "snapshot"]
+    }
+  },
+  "firestore": {
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Trusted administrator marker documents for Firestore rule RBAC."
+    },
+    "/desktop_licences_global/{licenceId}": {
+      "schema": { "$ref": "#/entities/DesktopLicence" },
+      "description": "Global software licences issued by the software owner."
+    },
+    "/licence_activations/{keyHash}": {
+      "schema": { "$ref": "#/entities/LicenceActivation" },
+      "description": "Non-PII split licence activation documents keyed by 64-hex SHA-256 of the licence key."
+    },
+    "/desktop_pairings_global/{pairingId}": {
+      "schema": { "$ref": "#/entities/DesktopPairing" },
+      "description": "One-time hashed pairing codes for linking additional Windows terminals."
+    },
+    "/desktop_device_tokens_global/{tokenId}": {
+      "schema": { "$ref": "#/entities/DesktopDeviceToken" },
+      "description": "Hashed device bearer tokens (server-only access)."
+    },
+    "/desktop_pairing_attempts_global/{attemptId}": {
+      "schema": { "$ref": "#/entities/DesktopPairingAttempt" },
+      "description": "Hashed IP rate-limiting state for pairing claims (server-only access)."
+    },
+    "/master_catalogue_releases/{releaseId}": {
+      "schema": { "$ref": "#/entities/MasterCatalogueRelease" },
+      "description": "Published central hardware product catalogue release metadata."
+    },
+    "/master_catalogue_versions/{versionId}/items/{itemId}": {
+      "schema": { "$ref": "#/entities/MasterCatalogueItem" },
+      "description": "Products belonging to a specific central catalogue release version."
+    },
+    "/entity_subscriptions/{subscriptionId}": {
+      "schema": { "$ref": "#/entities/EntitySubscription" },
+      "description": "Realtime entity subscription records."
+    },
+    "/tenants/{tenantId}/businesses/{businessId}": {
+      "schema": { "$ref": "#/entities/Business" },
+      "description": "Business profile documents scoped to a tenant."
+    },
+    "/tenants/{tenantId}/branches/{branchId}": {
+      "schema": { "$ref": "#/entities/Branch" },
+      "description": "Branch definitions scoped to a tenant."
+    },
+    "/tenants/{tenantId}/warehouses/{warehouseId}": {
+      "schema": { "$ref": "#/entities/Warehouse" },
+      "description": "Warehouse definitions scoped to a tenant."
+    },
+    "/tenants/{tenantId}/team/{memberId}": {
+      "schema": { "$ref": "#/entities/TeamMember" },
+      "description": "Staff team members scoped to a tenant."
+    },
+    "/tenants/{tenantId}/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Tenant hardware product catalogue."
+    },
+    "/tenants/{tenantId}/stock_movements/{movementId}": {
+      "schema": { "$ref": "#/entities/StockMovement" },
+      "description": "Immutable inventory movements scoped to a tenant."
+    },
+    "/tenants/{tenantId}/sales/{saleId}": {
+      "schema": { "$ref": "#/entities/Sale" },
+      "description": "Completed POS sales scoped to a tenant."
+    },
+    "/tenants/{tenantId}/pos_shifts/{shiftId}": {
+      "schema": { "$ref": "#/entities/PosShift" },
+      "description": "Cashier shift records scoped to a tenant."
+    },
+    "/tenants/{tenantId}/sales_returns/{returnId}": {
+      "schema": { "$ref": "#/entities/SalesReturn" },
+      "description": "Customer returns and refund settlements scoped to a tenant."
+    },
+    "/tenants/{tenantId}/suppliers/{supplierId}": {
+      "schema": { "$ref": "#/entities/Supplier" },
+      "description": "Suppliers scoped to a tenant."
+    },
+    "/tenants/{tenantId}/purchases/{purchaseId}": {
+      "schema": { "$ref": "#/entities/Purchase" },
+      "description": "Purchase orders scoped to a tenant."
+    },
+    "/tenants/{tenantId}/customers/{customerId}": {
+      "schema": { "$ref": "#/entities/Customer" },
+      "description": "Customers scoped to a tenant."
+    },
+    "/tenants/{tenantId}/accounting_accounts/{accountId}": {
+      "schema": { "$ref": "#/entities/AccountingAccount" },
+      "description": "Chart of accounts scoped to a tenant."
+    },
+    "/tenants/{tenantId}/journal_entries/{journalId}": {
+      "schema": { "$ref": "#/entities/JournalEntry" },
+      "description": "Posted double-entry journals scoped to a tenant."
+    },
+    "/tenants/{tenantId}/expenses/{expenseId}": {
+      "schema": { "$ref": "#/entities/Expense" },
+      "description": "Operating expense records scoped to a tenant."
+    },
+    "/tenants/{tenantId}/cashbook_entries/{entryId}": {
+      "schema": { "$ref": "#/entities/CashbookEntry" },
+      "description": "Cashbook entries scoped to a tenant."
+    },
+    "/tenants/{tenantId}/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Audit trail entries scoped to a tenant."
+    },
+    "/tenants/{tenantId}/discount_manager_credentials/{credId}": {
+      "schema": { "$ref": "#/entities/DiscountManagerCredential" },
+      "description": "Manager discount PIN hashes (server-only access)."
+    },
+    "/tenants/{tenantId}/discount_approval_attempts/{attemptId}": {
+      "schema": { "$ref": "#/entities/DiscountApprovalAttempt" },
+      "description": "Manager PIN rate-limiting attempts (server-only access)."
+    },
+    "/tenants/{tenantId}/paired_members/{memberUid}": {
+      "schema": { "$ref": "#/entities/PairedMember" },
+      "description": "Authorized paired Google accounts linked to a tenant."
+    },
+    "/tenants/{tenantId}/desktop_devices/{deviceId}": {
+      "schema": { "$ref": "#/entities/DesktopDevice" },
+      "description": "Paired desktop devices scoped to a tenant."
+    },
+    "/tenants/{tenantId}/desktop_sync_state/{syncId}": {
+      "schema": { "$ref": "#/entities/DesktopSyncState" },
+      "description": "Synchronised business snapshot state scoped to a tenant."
+    }
+  }
+}

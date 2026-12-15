@@ -228,18 +228,81 @@ function App() {
     role: 'Cashier',
     branchId: '',
   });
+  const [desktopConnectMode, setDesktopConnectMode] = useState<{
+    active: boolean;
+    port: number | null;
+    state: string;
+  }>(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('desktop_connect') !== '1') {
+      return { active: false, port: null, state: '' };
+    }
+    const rawPort = Number(params.get('port') || '');
+    const port = Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535 ? rawPort : null;
+    const rawState = params.get('state') || '';
+    const state = /^[a-zA-Z0-9_-]{8,128}$/.test(rawState) ? rawState : '';
+    return { active: true, port, state };
+  });
+  const [desktopCloudCode, setDesktopCloudCode] = useState('');
+  const [desktopConnectStatus, setDesktopConnectStatus] = useState<'idle' | 'sending' | 'sent' | 'manual'>('idle');
+  const [desktopConnectError, setDesktopConnectError] = useState('');
+
+  async function buildDesktopCloudCode(): Promise<string> {
+    const payload = await auth.getDesktopConnectPayload();
+    const json = JSON.stringify({ v: 1, ...payload });
+    const bytes = new TextEncoder().encode(json);
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    return `HRMS-CLOUD:${hex}`;
+  }
+
+  async function generateAndCopyDesktopCloudCode() {
+    setError('');
+    setNotice('');
+    try {
+      const code = await buildDesktopCloudCode();
+      setDesktopCloudCode(code);
+      await navigator.clipboard.writeText(code);
+      setNotice('Desktop Cloud Connection Code copied. Paste it into the Hardware Retail Windows app.');
+    } catch (e: any) {
+      setError(e?.message || 'Could not generate a Desktop Cloud Connection Code.');
+    }
+  }
+
+  function exitDesktopConnectMode() {
+    const url = new URL(window.location.href);
+    url.searchParams.delete('desktop_connect');
+    url.searchParams.delete('port');
+    url.searchParams.delete('state');
+    window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+    setDesktopConnectMode({ active: false, port: null, state: '' });
+  }
 
   useEffect(() => {
+    let active = true;
     auth
       .getUser()
-      .then(setUser)
-      .catch(e => setError(e.message || 'Unable to restore sign-in session.'))
-      .finally(() => setAuthLoading(false));
+      .then((u) => {
+        if (active) setUser(u);
+      })
+      .catch((e) => {
+        if (active) setError(e.message || 'Unable to restore sign-in session.');
+      })
+      .finally(() => {
+        if (active) setAuthLoading(false);
+      });
+    const unsubscribeAuth = auth.onAuthChange((u) => {
+      if (active) {
+        setUser(u);
+        setAuthLoading(false);
+      }
+    });
     const onOnline = () => setOnline(true);
     const onOffline = () => setOnline(false);
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
     return () => {
+      active = false;
+      unsubscribeAuth();
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
     };
@@ -320,6 +383,45 @@ function App() {
   useEffect(() => {
     if (user) loadWorkspace();
   }, [user]);
+
+  useEffect(() => {
+    if (!desktopConnectMode.active || !user) return;
+    let cancelled = false;
+    async function handoffToDesktop() {
+      setDesktopConnectError('');
+      setDesktopConnectStatus('sending');
+      try {
+        const code = await buildDesktopCloudCode();
+        if (cancelled) return;
+        setDesktopCloudCode(code);
+        if (desktopConnectMode.port && desktopConnectMode.state) {
+          try {
+            const res = await fetch(`http://127.0.0.1:${desktopConnectMode.port}/callback`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ code, state: desktopConnectMode.state }),
+            });
+            if (!cancelled && res.ok) {
+              setDesktopConnectStatus('sent');
+              return;
+            }
+          } catch {
+            // Fall back to copyable code if loopback request is blocked by browser privacy rules
+          }
+        }
+        if (!cancelled) setDesktopConnectStatus('manual');
+      } catch (e: any) {
+        if (!cancelled) {
+          setDesktopConnectStatus('manual');
+          setDesktopConnectError(e?.message || 'Could not prepare desktop cloud authorization.');
+        }
+      }
+    }
+    handoffToDesktop();
+    return () => {
+      cancelled = true;
+    };
+  }, [desktopConnectMode.active, desktopConnectMode.port, desktopConnectMode.state, user?.userId]);
 
   const isSoftwareOwner =
     String(user?.email || '').trim().toLowerCase() === 'collkip@gmail.com';
@@ -766,7 +868,8 @@ function App() {
   async function signIn() {
     setError('');
     try {
-      await auth.signInWithRedirect();
+      const signedInUser = await auth.signInWithRedirect();
+      if (signedInUser) setUser(signedInUser);
     } catch (e: any) {
       setError(e.message || 'Sign-in could not start. Please try again.');
     }
@@ -844,9 +947,13 @@ function App() {
               </div>
               <b>HardwareDesk</b>
             </div>
-            <span className="eyebrow">WELCOME</span>
-            <h2>Sign in to your workspace</h2>
-            <p>Use your AppDeploy account to access your business workspace.</p>
+            <span className="eyebrow">{desktopConnectMode.active ? 'WINDOWS DESKTOP AUTHORIZATION' : 'WELCOME'}</span>
+            <h2>{desktopConnectMode.active ? 'Sign in to connect your Windows app' : 'Sign in to your workspace'}</h2>
+            <p>
+              {desktopConnectMode.active
+                ? 'Sign in with your Google account so your Windows desktop app can activate licences, pair computers, and sync with the cloud.'
+                : 'Use your Google account to access your business workspace.'}
+            </p>
             {error && <div className="alert error">{error}</div>}
             <button className="primary-button full" onClick={signIn}>
               Continue to secure sign in <span>→</span>
@@ -858,6 +965,92 @@ function App() {
               By continuing, you agree to use this system in accordance with
               your organization's policies. Add your business Terms and Privacy
               links before commercial launch.
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+
+  if (desktopConnectMode.active)
+    return (
+      <div className="login-shell">
+        <div className="login-art">
+          <div className="brand">
+            <div className="brand-mark">
+              <Package size={23} />
+            </div>
+            <span>
+              Hardware<span className="brand-light">Desk</span>
+            </span>
+          </div>
+          <div className="login-message">
+            <span className="eyebrow">WINDOWS DESKTOP CLOUD LINK</span>
+            <h1>Connect your Windows installation.</h1>
+            <p>
+              Your verified Google identity authorizes your desktop app to
+              verify licences, pair branch computers, and sync snapshots directly
+              with Cloud Firestore.
+            </p>
+          </div>
+          <div className="login-foot">
+            Signed in as {user.email || user.userId}
+          </div>
+        </div>
+        <div className="login-panel">
+          <div className="login-card">
+            <span className="eyebrow">DESKTOP AUTHORIZATION</span>
+            <h2>
+              {desktopConnectStatus === 'sent'
+                ? 'Windows app connected'
+                : desktopConnectStatus === 'sending'
+                  ? 'Connecting Windows app…'
+                  : 'Complete connection in Windows app'}
+            </h2>
+            <p>
+              {desktopConnectStatus === 'sent'
+                ? `Connected as ${user.email || user.userId}. You may return to the Hardware Retail Management System desktop window now.`
+                : 'If the Windows app did not receive your session automatically, copy the one-click connection code below and paste it into the desktop app.'}
+            </p>
+            {desktopConnectError && <div className="alert error">{desktopConnectError}</div>}
+            {desktopConnectStatus === 'sent' && (
+              <div className="alert success">
+                <CheckCircle2 size={17} />
+                Session delivered to Hardware Retail Desktop.
+              </div>
+            )}
+            {desktopCloudCode && (
+              <div className="pairing-code-result" style={{ marginBottom: '1rem' }}>
+                <span className="pairing-code-label">DESKTOP CLOUD CONNECTION CODE</span>
+                <small style={{ wordBreak: 'break-all', display: 'block', margin: '0.5rem 0' }}>
+                  {desktopCloudCode.slice(0, 44)}…
+                </small>
+                <button
+                  type="button"
+                  className="primary-button full"
+                  onClick={() => {
+                    navigator.clipboard.writeText(desktopCloudCode);
+                    setDesktopConnectStatus('sent');
+                  }}
+                >
+                  Copy Desktop Cloud Code
+                </button>
+              </div>
+            )}
+            <div style={{ display: 'grid', gap: '0.6rem', marginTop: '0.75rem' }}>
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={exitDesktopConnectMode}
+              >
+                Open Web Portal Workspace
+              </button>
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={signOut}
+              >
+                Switch Google account
+              </button>
             </div>
           </div>
         </div>
@@ -1960,7 +2153,7 @@ function App() {
                     </h2>
                     <p>
                       {online
-                        ? 'The hosted workspace can communicate with the AppDeploy backend.'
+                        ? 'The hosted workspace can communicate with the cloud database.'
                         : 'Cloud operations are unavailable until connectivity returns.'}
                     </p>
                   </div>
@@ -1995,7 +2188,7 @@ function App() {
                 <div className="panel-heading">
                   <div>
                     <h3>Connect a Windows computer</h3>
-                    <p>Generate a one-time code here, then enter it in the Hardware Retail Windows application. Keep both devices online until the first sync finishes.</p>
+                    <p>Generate a one-time pairing code to link an additional branch computer after activating your primary computer.</p>
                   </div>
                   <Smartphone size={22} />
                 </div>
@@ -2008,11 +2201,25 @@ function App() {
                     <button className="secondary-button" onClick={() => navigator.clipboard.writeText(desktopPairing.code)}>Copy code</button>
                   </div>
                 ) : (
-                  <p className="muted">No active code has been generated in this session.</p>
+                  <p className="muted">No active pairing code has been generated in this session.</p>
                 )}
                 <button className="primary-button" onClick={generateDesktopPairing} disabled={!online || pairingLoading}>
-                  <Plus size={16} /> {pairingLoading ? 'Generating…' : desktopPairing ? 'Generate a new code' : 'Generate pairing code'}
+                  <Plus size={16} /> {pairingLoading ? 'Generating…' : desktopPairing ? 'Generate a new pairing code' : 'Generate pairing code'}
                 </button>
+                <div style={{ marginTop: '1.25rem', paddingTop: '1rem', borderTop: '1px solid #e5ece8' }}>
+                  <h4 style={{ margin: '0 0 0.35rem', fontSize: '0.95rem' }}>Desktop Cloud Connection Code</h4>
+                  <p className="muted" style={{ marginBottom: '0.75rem' }}>
+                    Paste this code in the Windows app if browser handoff is blocked on a workstation.
+                  </p>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={generateAndCopyDesktopCloudCode}
+                    disabled={!online}
+                  >
+                    <KeyRound size={15} /> Copy Desktop Cloud Code
+                  </button>
+                </div>
               </section>
 
               <section className="panel">

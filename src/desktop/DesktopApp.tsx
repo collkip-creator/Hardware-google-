@@ -19,6 +19,7 @@ type Tab = 'overview' | 'catalogue' | 'pos' | 'inventory' | 'procurement' | 'cus
 type SyncStatus = { paired: boolean; ownerDevice: boolean; licenceActive: boolean; licenceStatus: string; licenceMessage: string | null; lastSyncAt: string | null };
 type SyncResult = { ownerDevice: boolean; updatedAt: string; branches: number; staff: number };
 type PairingCodeResult = { code: string; expiresAt: string; ownerDevice: boolean };
+type CloudConnectionStatus = { connected: boolean; uid: string | null; email: string | null; name: string | null };
 
 export default function DesktopApp() {
   const [status, setStatus] = useState<LocalStatus | null>(null);
@@ -52,15 +53,32 @@ export default function DesktopApp() {
   const [syncing, setSyncing] = useState(false);
   const [refreshingLicence, setRefreshingLicence] = useState(false);
   const [inventoryRefreshVersion, setInventoryRefreshVersion] = useState(0);
+  const [cloudStatus, setCloudStatus] = useState<CloudConnectionStatus>({ connected: false, uid: null, email: null, name: null });
+  const [connectingCloud, setConnectingCloud] = useState(false);
+  const [cloudCode, setCloudCode] = useState('');
+  const [cloudAuthUrl, setCloudAuthUrl] = useState('');
+  const [showCloudCodeEntry, setShowCloudCodeEntry] = useState(false);
   const lastCloudVersion = useRef('');
+  const cloudPollTimer = useRef<number | null>(null);
+
+  const stopCloudPolling = () => {
+    if (cloudPollTimer.current !== null) {
+      window.clearInterval(cloudPollTimer.current);
+      cloudPollTimer.current = null;
+    }
+  };
 
   useEffect(() => {
     const initialise = async () => {
       try {
         let local = await invoke<LocalStatus>('get_local_status');
-        const sync = await invoke<SyncStatus>('get_device_sync_status');
+        const [sync, cloud] = await Promise.all([
+          invoke<SyncStatus>('get_device_sync_status'),
+          invoke<CloudConnectionStatus>('get_cloud_connection_status'),
+        ]);
         setSyncStatus(sync);
-        if (sync.paired && navigator.onLine && local.staffCount === 0 && !sync.ownerDevice) {
+        setCloudStatus(cloud);
+        if (sync.paired && navigator.onLine && local.staffCount === 0 && !sync.ownerDevice && cloud.connected) {
           try {
             const result = await invoke<SyncResult>('bootstrap_desktop_workspace');
             setSyncStatus({ ...sync, lastSyncAt: result.updatedAt });
@@ -74,7 +92,11 @@ export default function DesktopApp() {
     initialise();
     const onOnline = () => setOnline(true), onOffline = () => setOnline(false);
     window.addEventListener('online', onOnline); window.addEventListener('offline', onOffline);
-    return () => { window.removeEventListener('online', onOnline); window.removeEventListener('offline', onOffline); };
+    return () => {
+      stopCloudPolling();
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
   }, []);
 
   async function refreshWorkspace(actorId: string) {
@@ -94,14 +116,14 @@ export default function DesktopApp() {
 
   // Keep paired desktops current while signed in; do not require sign-out/sign-in.
   useEffect(() => {
-    if (!session || !syncStatus.paired) return;
+    if (!session || !syncStatus.paired || !cloudStatus.connected) return;
     const onLocalDataChanged = () => { if (navigator.onLine) void syncNow(); };
     window.addEventListener('hrms:local-data-changed', onLocalDataChanged);
     return () => window.removeEventListener('hrms:local-data-changed', onLocalDataChanged);
-  }, [session?.staffId, session?.role, syncStatus.paired, syncing]);
+  }, [session?.staffId, session?.role, syncStatus.paired, cloudStatus.connected, syncing]);
 
   useEffect(() => {
-    if (!session || !syncStatus.paired || !online) return;
+    if (!session || !syncStatus.paired || !online || !cloudStatus.connected) return;
     lastCloudVersion.current = syncStatus.lastSyncAt || lastCloudVersion.current;
     let running = false;
     const poll = async () => {
@@ -124,20 +146,90 @@ export default function DesktopApp() {
     };
     const timer = window.setInterval(poll, 30000);
     return () => window.clearInterval(timer);
-  }, [session?.staffId, session?.role, syncStatus.paired, online]);
+  }, [session?.staffId, session?.role, syncStatus.paired, online, cloudStatus.connected]);
 
   async function syncIfPaired() {
     const current = await invoke<SyncStatus>('get_device_sync_status');
     setSyncStatus(current);
-    if (!current.paired || !navigator.onLine) return;
+    if (!current.paired || !navigator.onLine || !cloudStatus.connected) return;
     const result = await invoke<SyncResult>('sync_desktop_workspace', { actorStaffId: session!.staffId });
     setSyncStatus({ ...current, lastSyncAt: result.updatedAt });
+  }
+
+  async function connectGoogleCloud() {
+    setError(''); setNotice(''); setConnectingCloud(true); stopCloudPolling();
+    try {
+      if (!navigator.onLine) throw new Error('Connect this computer to the internet before signing in with Google.');
+      const res = await invoke<{ authUrl: string }>('start_desktop_google_connect');
+      setCloudAuthUrl(res.authUrl);
+      const startedAt = Date.now();
+      cloudPollTimer.current = window.setInterval(async () => {
+        try {
+          const next = await invoke<CloudConnectionStatus>('get_cloud_connection_status');
+          if (next.connected) {
+            stopCloudPolling();
+            setCloudStatus(next);
+            setConnectingCloud(false);
+            setCloudAuthUrl('');
+            setShowCloudCodeEntry(false);
+            const refreshedSync = await invoke<SyncStatus>('get_device_sync_status').catch(() => syncStatus);
+            setSyncStatus(refreshedSync);
+            setNotice(`Google Cloud Account connected: ${next.email || next.uid}`);
+            return;
+          }
+          if (Date.now() - startedAt > 120000) {
+            stopCloudPolling();
+            setConnectingCloud(false);
+            setShowCloudCodeEntry(true);
+            setError('Browser sign-in timed out. Finish sign-in in the browser or paste your Desktop Cloud Connection Code below.');
+          }
+        } catch {
+          // Keep polling until connected or timeout
+        }
+      }, 1500);
+    } catch (e) {
+      stopCloudPolling();
+      setConnectingCloud(false);
+      setError(String(e).replace(/^Error: /, ''));
+    }
+  }
+
+  async function connectWithCloudCode(event: FormEvent) {
+    event.preventDefault(); setError(''); setNotice(''); setBusy(true);
+    try {
+      if (!navigator.onLine) throw new Error('Connect this computer to the internet before verifying the connection code.');
+      const next = await invoke<CloudConnectionStatus>('complete_desktop_cloud_connect', { cloudCode: cloudCode.trim() });
+      stopCloudPolling();
+      setConnectingCloud(false);
+      setCloudAuthUrl('');
+      setCloudCode('');
+      setShowCloudCodeEntry(false);
+      setCloudStatus(next);
+      const refreshedSync = await invoke<SyncStatus>('get_device_sync_status').catch(() => syncStatus);
+      setSyncStatus(refreshedSync);
+      setNotice(`Google Cloud Account connected: ${next.email || next.uid}`);
+    } catch (e) { setError(String(e).replace(/^Error: /, '')); }
+    finally { setBusy(false); }
+  }
+
+  async function disconnectGoogleCloud() {
+    setError(''); setNotice(''); setBusy(true);
+    try {
+      stopCloudPolling();
+      await invoke('disconnect_desktop_cloud_account');
+      setConnectingCloud(false);
+      setCloudAuthUrl('');
+      setCloudStatus({ connected: false, uid: null, email: null, name: null });
+      setNotice('Google Cloud Account disconnected from this computer. Offline POS and local records remain intact.');
+    } catch (e) { setError(String(e).replace(/^Error: /, '')); }
+    finally { setBusy(false); }
   }
 
   async function activateLicence(event: FormEvent) {
     event.preventDefault(); setError(''); setNotice(''); setBusy(true);
     try {
       if (!navigator.onLine) throw new Error('Connect this computer to the internet to activate your licence.');
+      if (!cloudStatus.connected) throw new Error('Connect your Google Cloud Account first before activating a licence.');
       await invoke('activate_desktop_licence', { licenceKey: licenceKey.trim(), deviceName: 'Windows desktop', actorStaffId: session?.staffId ?? null });
       setLicenceKey('');
       const next = await invoke<SyncStatus>('get_device_sync_status');
@@ -152,6 +244,7 @@ export default function DesktopApp() {
     event?.preventDefault(); setError(''); setNotice(''); setSyncing(true);
     try {
       if (!navigator.onLine) throw new Error('Connect this computer to the internet before pairing.');
+      if (!cloudStatus.connected) throw new Error('Connect your Google Cloud Account first before pairing this computer.');
       await invoke('pair_desktop_device', { pairingCode: pairingCode.trim(), deviceName: 'Windows desktop' });
       setPairingCode('');
       const result = await invoke<SyncResult>('bootstrap_desktop_workspace');
@@ -170,6 +263,7 @@ export default function DesktopApp() {
     setError(''); setNotice(''); setSyncing(true); setPairingResult(null);
     try {
       if (!navigator.onLine) throw new Error('Connect this computer to the internet to generate a pairing code.');
+      if (!cloudStatus.connected) throw new Error('Connect your Google Cloud Account first before generating a pairing code.');
       const result = await invoke<PairingCodeResult>('generate_desktop_pairing_code', { actorStaffId: session!.staffId });
       setPairingResult(result);
       setNotice('A one-time pairing code has been generated. It expires in 10 minutes.');
@@ -265,12 +359,29 @@ export default function DesktopApp() {
       <p className="muted">{status.setupRequired ? 'Create the first Business Owner account. Your account is stored securely on this computer.' : 'Sign in using your local staff username and password. Offline sign-in is supported after the account is registered on this computer.'}</p>
       {error && <p className="error" role="alert">{error}</p>}
       {notice && <p className="success" role="status">{notice}</p>}
+      <CloudAccountCard
+        cloudStatus={cloudStatus}
+        online={online}
+        busy={busy}
+        connectingCloud={connectingCloud}
+        cloudAuthUrl={cloudAuthUrl}
+        cloudCode={cloudCode}
+        showCloudCodeEntry={showCloudCodeEntry}
+        onChangeCloudCode={setCloudCode}
+        onToggleCodeEntry={() => setShowCloudCodeEntry(v => !v)}
+        onConnectBrowser={connectGoogleCloud}
+        onCancelBrowser={() => { stopCloudPolling(); setConnectingCloud(false); setCloudAuthUrl(''); }}
+        onConnectWithCode={connectWithCloudCode}
+        onDisconnect={disconnectGoogleCloud}
+        onCopyUrl={() => { navigator.clipboard.writeText(cloudAuthUrl); setNotice('Sign-in link copied to clipboard.'); }}
+      />
       {!syncStatus.paired && <div className="pair-device-card">
         <h2>Activate your business licence</h2>
         <p>{status.setupRequired ? 'Enter the licence key issued by Collkip. The first computer activated becomes the primary Business Owner computer.' : 'This computer is not yet linked to a licensed business. Enter the licence key issued by Collkip to activate it as the primary Business Owner computer.'}</p>
+        {!cloudStatus.connected && <p className="helper-hint">Connect your Google Cloud Account above before activating your licence.</p>}
         <form onSubmit={activateLicence}>
           <label>Licence key<input value={licenceKey} onChange={e=>setLicenceKey(e.target.value.toUpperCase())} autoComplete="off" placeholder="HRMS-XXXX-XXXX-XXXX-XXXX" required minLength={12} maxLength={100}/></label>
-          <button className="primary" type="submit" disabled={busy || !online || licenceKey.trim().length<12}>{busy?'Activating…':'Activate licence'}</button>
+          <button className="primary" type="submit" disabled={busy || !online || !cloudStatus.connected || licenceKey.trim().length<12}>{busy?'Activating…':'Activate licence'}</button>
         </form>
       </div>}
       {(!status.setupRequired || syncStatus.paired) &&       <form onSubmit={submitLogin}>
@@ -283,11 +394,12 @@ export default function DesktopApp() {
       <div className="pair-device-card">
         <h2>Already have a business?</h2>
         <p>Enter the one-time code generated by the Business Owner on any authorised computer. Staff accounts will be downloaded for offline sign-in.</p>
+        {!cloudStatus.connected && <p className="helper-hint">Connect your Google Cloud Account above before pairing this computer.</p>}
         <form onSubmit={pairThisComputer}>
           <label>8-digit pairing code<input value={pairingCode} onChange={e=>setPairingCode(e.target.value.replace(/\D/g,'').slice(0,8))} inputMode="numeric" maxLength={8} placeholder="Enter pairing code" required/></label>
-          <button className="secondary" type="submit" disabled={syncing || pairingCode.length!==8 || !online}>{syncing?'Pairing and syncing…':'Pair this computer'}</button>
+          <button className="secondary" type="submit" disabled={syncing || pairingCode.length!==8 || !online || !cloudStatus.connected}>{syncing?'Pairing and syncing…':'Pair this computer'}</button>
         </form>
-        {syncStatus.paired&&<button className="secondary" onClick={syncNow} disabled={syncing || !online}>{syncing?'Syncing…':'Sync now'}</button>}
+        {syncStatus.paired&&<button className="secondary" onClick={syncNow} disabled={syncing || !online || !cloudStatus.connected}>{syncing?'Syncing…':'Sync now'}</button>}
       </div>
       <div className="footnote">Device ID: {status.deviceId}</div>
     </section></main>
@@ -338,7 +450,7 @@ export default function DesktopApp() {
     </aside>
     <section className="main-area"><header className="main-header"><div><span className="eyebrow">HARDWARE RETAIL MANAGEMENT</span><h1>{nav.find(n=>n.id===tab)?.label}</h1></div><div className="owner-chip"><span className="avatar">{session.displayName.slice(0,1).toUpperCase()}</span><span>{session.displayName}<small>Business Owner</small></span>{syncStatus.paired&&<><button className="secondary" type="button" onClick={syncNow} disabled={!online||syncing}>{syncing?'Synchronising…':'Sync now'}</button><button className="secondary" type="button" onClick={refreshLicenceStatus} disabled={!online||refreshingLicence}>{refreshingLicence?'Checking licence…':'Refresh licence status'}</button></>}</div></header>
       {error&&<p className="error global-message">{error}</p>}{notice&&<p className="success global-message">{notice}</p>}
-      {session.role === 'Business Owner' && syncStatus.paired && !syncStatus.licenceActive && <div className="content-card licence-activation-card"><div className="section-heading"><div><h2>{syncStatus.licenceStatus === 'none' ? 'Activate your business licence' : 'Replace your business licence'}</h2><p>{syncStatus.licenceMessage || 'Your business licence is not active. Enter a replacement key below.'} Your existing business data and local accounts will be preserved. You can do this from any authorised computer.</p></div></div><form className="inline-form" onSubmit={activateLicence}><label>Licence key<input value={licenceKey} onChange={e=>setLicenceKey(e.target.value.toUpperCase())} autoComplete="off" placeholder="HRMS-XXXX-XXXX-XXXX-XXXX" required minLength={12} maxLength={100}/></label><button className="primary" type="submit" disabled={busy||!online||licenceKey.trim().length<12}>{busy?'Processing…':syncStatus.licenceStatus === 'none' ? 'Activate licence' : 'Replace licence'}</button></form></div>}
+      {session.role === 'Business Owner' && syncStatus.paired && !syncStatus.licenceActive && <div className="content-card licence-activation-card"><div className="section-heading"><div><h2>{syncStatus.licenceStatus === 'none' ? 'Activate your business licence' : 'Replace your business licence'}</h2><p>{syncStatus.licenceMessage || 'Your business licence is not active. Enter a replacement key below.'} Your existing business data and local accounts will be preserved. You can do this from any authorised computer.</p></div></div>{!cloudStatus.connected && <div className="cloud-waiting-box"><p className="helper-hint">Connect your Google Cloud Account before activating or replacing a licence.</p><button className="secondary" type="button" onClick={connectGoogleCloud} disabled={!online || connectingCloud}>{connectingCloud ? 'Waiting for browser…' : 'Connect with Google in Browser'}</button></div>}<form className="inline-form" onSubmit={activateLicence}><label>Licence key<input value={licenceKey} onChange={e=>setLicenceKey(e.target.value.toUpperCase())} autoComplete="off" placeholder="HRMS-XXXX-XXXX-XXXX-XXXX" required minLength={12} maxLength={100}/></label><button className="primary" type="submit" disabled={busy||!online||!cloudStatus.connected||licenceKey.trim().length<12}>{busy?'Processing…':syncStatus.licenceStatus === 'none' ? 'Activate licence' : 'Replace licence'}</button></form></div>}
       {!business?<div className="panel"><p>Loading your business workspace…</p></div>:<>
       {tab==='overview'&&<><div className="welcome-card"><div><p className="eyebrow">YOUR BUSINESS WORKSPACE</p><h2>{business.name}</h2><p>Manage your business details, branches, staff accounts and authorised computers from one place.</p></div><div className="welcome-mark">HR</div></div>
         <div className="metric-grid"><Metric label="Branches" value={branches.length} hint="Registered locations"/><Metric label="Staff accounts" value={staff.length} hint="Local accounts on this device"/><Metric label="Authorised devices" value={devices.length} hint="Device records on this computer"/></div>
@@ -351,7 +463,8 @@ export default function DesktopApp() {
       {tab==='procurement'&&<SuppliersPurchasingWorkspace session={session} />}
       {tab==='customers'&&<CustomersWorkspace session={session} />}
       {tab==='accounting'&&<AccountingWorkspace session={session} />}
-      {tab==='reports'&&<ReportsWorkspace session={session} />}\n      {tab==='audit'&&<AuditTrailWorkspace actorStaffId={session.staffId} />}
+      {tab==='reports'&&<ReportsWorkspace session={session} />}
+      {tab==='audit'&&<AuditTrailWorkspace actorStaffId={session.staffId} />}
       {tab==='business'&&business&&<div className="content-card"><div className="section-heading"><div><h2>Business details</h2><p>These details identify your business in the desktop workspace.</p></div></div>
         <form className="form-grid" onSubmit={saveBusiness}><div className="wide logo-upload"><div className="logo-preview">{business.logoDataUrl?<img src={business.logoDataUrl} alt="Business logo"/>:<span>LOGO</span>}</div><label>Business logo<input type="file" accept="image/png,image/jpeg,image/webp" onChange={async e=>{const file=e.target.files?.[0];if(!file)return;if(file.size>100*1024){setError("For reliable cloud sync, use a logo image of 100 KB or smaller.");return;}const reader=new FileReader();reader.onload=()=>updateBusiness("logoDataUrl",String(reader.result));reader.readAsDataURL(file);}}/><small>PNG, JPG or WebP · Maximum 100 KB</small></label>{business.logoDataUrl&&<button type="button" className="secondary" onClick={()=>updateBusiness("logoDataUrl","")}>Remove logo</button>}</div><label className="wide">Business / trading name<input value={business.name} onChange={e=>updateBusiness('name',e.target.value)} required minLength={2} maxLength={120}/></label><label>Phone number<input value={business.phone||''} onChange={e=>updateBusiness('phone',e.target.value)} placeholder="+254…"/></label><label>Email address<input type="email" value={business.email||''} onChange={e=>updateBusiness('email',e.target.value)} placeholder="name@business.co.ke"/></label><label className="wide">Business address<textarea value={business.address||''} onChange={e=>updateBusiness('address',e.target.value)} rows={3}/></label><label>Currency<select value={business.currency} onChange={e=>updateBusiness('currency',e.target.value)}><option value="KES">KES — Kenyan Shilling</option><option value="USD">USD — US Dollar</option><option value="UGX">UGX — Uganda Shilling</option><option value="TZS">TZS — Tanzania Shilling</option></select></label><label>Time zone<input value={business.timezone} onChange={e=>updateBusiness('timezone',e.target.value)} required/></label><div className="wide form-actions"><button className="primary" disabled={busy}>Save business profile</button></div></form>
       </div>}
@@ -360,13 +473,29 @@ export default function DesktopApp() {
         {credentials&&<div className="credential-box"><h3>New staff login credentials</h3><p>Share these details securely with the staff member. The temporary password is displayed only this once.</p><div className="credential-line"><span>Username</span><strong>{credentials.username}</strong><button className="secondary" type="button" onClick={()=>navigator.clipboard.writeText(credentials.username)}>Copy</button></div><div className="credential-line"><span>Temporary password</span><strong>{credentials.temporaryPassword}</strong><button className="secondary" type="button" onClick={()=>navigator.clipboard.writeText(credentials.temporaryPassword)}>Copy</button></div><button className="secondary" onClick={()=>navigator.clipboard.writeText(`Username: ${credentials.username}\nTemporary password: ${credentials.temporaryPassword}`)}>Copy both credentials</button></div>}
       </div><div className="content-card"><div className="section-heading"><div><h2>Staff accounts</h2><p>{staff.length} account(s) stored on this computer.</p></div></div>{staff.length===0?<Empty text="No staff accounts have been created yet."/>:<DataTable headers={['Name','Username','Role','Status']} rows={staff.map(s=>[s.displayName,s.username,s.role,s.status])}/>}</div></>}
       {tab==='devices'&&<div className="content-card"><div className="section-heading"><div><h2>Computer devices</h2><p>Manage authorised computers for this business. The Business Owner can generate pairing codes from any authorised computer.</p></div></div>
-        <div className="device-sync-status"><strong>{syncStatus.paired?'Paired with owner portal':'Not yet paired'}</strong><span>{syncStatus.paired?(syncStatus.ownerDevice?'Primary owner computer':'Additional business computer'):'The Business Owner can generate a code from any authorised computer.'}</span><small>Last successful sync: {syncStatus.lastSyncAt?new Date(syncStatus.lastSyncAt).toLocaleString():'Not yet synchronised'}</small></div>
-        {!syncStatus.paired&&<form className="inline-form" onSubmit={pairThisComputer}><label>8-digit pairing code<input value={pairingCode} onChange={e=>setPairingCode(e.target.value.replace(/\D/g,'').slice(0,8))} inputMode="numeric" maxLength={8} placeholder="Enter pairing code" required/></label><button className="primary" disabled={busy||syncing||pairingCode.length!==8||!online}>Pair this computer</button></form>}
+        <CloudAccountCard
+          cloudStatus={cloudStatus}
+          online={online}
+          busy={busy}
+          connectingCloud={connectingCloud}
+          cloudAuthUrl={cloudAuthUrl}
+          cloudCode={cloudCode}
+          showCloudCodeEntry={showCloudCodeEntry}
+          onChangeCloudCode={setCloudCode}
+          onToggleCodeEntry={() => setShowCloudCodeEntry(v => !v)}
+          onConnectBrowser={connectGoogleCloud}
+          onCancelBrowser={() => { stopCloudPolling(); setConnectingCloud(false); setCloudAuthUrl(''); }}
+          onConnectWithCode={connectWithCloudCode}
+          onDisconnect={disconnectGoogleCloud}
+          onCopyUrl={() => { navigator.clipboard.writeText(cloudAuthUrl); setNotice('Sign-in link copied to clipboard.'); }}
+        />
+        <div className="device-sync-status"><strong>{syncStatus.paired?'Paired with cloud workspace':'Not yet paired'}</strong><span>{syncStatus.paired?(syncStatus.ownerDevice?'Primary owner computer':'Additional business computer'):'The Business Owner can generate a code from any authorised computer.'}</span><small>Last successful sync: {syncStatus.lastSyncAt?new Date(syncStatus.lastSyncAt).toLocaleString():'Not yet synchronised'}</small></div>
+        {!syncStatus.paired&&<form className="inline-form" onSubmit={pairThisComputer}><label>8-digit pairing code<input value={pairingCode} onChange={e=>setPairingCode(e.target.value.replace(/\D/g,'').slice(0,8))} inputMode="numeric" maxLength={8} placeholder="Enter pairing code" required/></label><button className="primary" disabled={busy||syncing||pairingCode.length!==8||!online||!cloudStatus.connected}>Pair this computer</button></form>}
         {syncStatus.paired&&<div className="device-actions">
-          {syncStatus.paired&&session.role === 'Business Owner'&&<><button className="primary" onClick={generatePairingCode} disabled={syncing||!online}>{syncing?'Generating…':'Generate pairing code'}</button>
+          {syncStatus.paired&&session.role === 'Business Owner'&&<><button className="primary" onClick={generatePairingCode} disabled={syncing||!online||!cloudStatus.connected}>{syncing?'Generating…':'Generate pairing code'}</button>
           {pairingResult&&<div className="credential-box"><h3>One-time computer pairing code</h3><strong className="pairing-code">{pairingResult.code}</strong><p>Enter this code on the additional Windows computer. It expires at {new Date(pairingResult.expiresAt).toLocaleString()}.</p><button className="secondary" onClick={()=>navigator.clipboard.writeText(pairingResult.code)}>Copy code</button></div>}</>}
           {!syncStatus.ownerDevice&&<p className="muted">The Business Owner account can generate pairing codes from any authorised computer.</p>}
-          <button className="secondary" onClick={syncNow} disabled={syncing||!online}>{syncing?'Synchronising…':'Sync now'}</button>
+          <button className="secondary" onClick={syncNow} disabled={syncing||!online||!cloudStatus.connected}>{syncing?'Synchronising…':'Sync now'}</button>
         </div>}
         <div className="device-id">This computer ID: {status.deviceId}</div>
       </div>}
@@ -374,6 +503,101 @@ export default function DesktopApp() {
       </>}
     </section>
   </main>;
+}
+
+function CloudAccountCard({
+  cloudStatus,
+  online,
+  busy,
+  connectingCloud,
+  cloudAuthUrl,
+  cloudCode,
+  showCloudCodeEntry,
+  onChangeCloudCode,
+  onToggleCodeEntry,
+  onConnectBrowser,
+  onCancelBrowser,
+  onConnectWithCode,
+  onDisconnect,
+  onCopyUrl,
+}: {
+  cloudStatus: CloudConnectionStatus;
+  online: boolean;
+  busy: boolean;
+  connectingCloud: boolean;
+  cloudAuthUrl: string;
+  cloudCode: string;
+  showCloudCodeEntry: boolean;
+  onChangeCloudCode: (value: string) => void;
+  onToggleCodeEntry: () => void;
+  onConnectBrowser: () => void;
+  onCancelBrowser: () => void;
+  onConnectWithCode: (event: FormEvent) => void;
+  onDisconnect: () => void;
+  onCopyUrl: () => void;
+}) {
+  return (
+    <div className="pair-device-card">
+      <h2>Google Cloud Account</h2>
+      {cloudStatus.connected ? (
+        <>
+          <div className="device-sync-status">
+            <strong>Connected as {cloudStatus.name || cloudStatus.email || 'Verified Google user'}</strong>
+            {cloudStatus.email && <span>{cloudStatus.email}</span>}
+            <small>Used for licence verification, computer pairing, and Cloud Firestore sync.</small>
+          </div>
+          <div className="cloud-account-actions">
+            <button className="secondary" type="button" onClick={onConnectBrowser} disabled={busy || !online || connectingCloud}>
+              {connectingCloud ? 'Waiting for browser…' : 'Switch Google account'}
+            </button>
+            <button className="secondary" type="button" onClick={onDisconnect} disabled={busy}>
+              Disconnect
+            </button>
+          </div>
+        </>
+      ) : (
+        <>
+          <p>Sign in with your verified Google account to activate licences, pair computers, or sync directly with Cloud Firestore.</p>
+          <div className="cloud-account-actions">
+            <button className="primary" type="button" onClick={onConnectBrowser} disabled={busy || !online || connectingCloud}>
+              {connectingCloud ? 'Waiting for browser sign-in…' : 'Connect with Google in Browser'}
+            </button>
+            <button className="secondary" type="button" onClick={onToggleCodeEntry} disabled={busy}>
+              {showCloudCodeEntry ? 'Hide connection code' : 'Paste Cloud Connection Code'}
+            </button>
+          </div>
+        </>
+      )}
+
+      {connectingCloud && cloudAuthUrl && (
+        <div className="cloud-waiting-box">
+          <p>Complete sign-in in the browser window that just opened. This desktop app will update automatically.</p>
+          <div className="cloud-account-actions">
+            <button className="secondary" type="button" onClick={onCopyUrl}>Copy sign-in link</button>
+            <button className="secondary" type="button" onClick={onCancelBrowser}>Cancel</button>
+          </div>
+        </div>
+      )}
+
+      {showCloudCodeEntry && (
+        <form onSubmit={onConnectWithCode}>
+          <label>
+            Desktop Cloud Connection Code
+            <input
+              value={cloudCode}
+              onChange={e => onChangeCloudCode(e.target.value)}
+              placeholder="HRMS-CLOUD:..."
+              autoComplete="off"
+              required
+            />
+          </label>
+          <button className="secondary" type="submit" disabled={busy || !online || !cloudCode.trim().startsWith('HRMS-CLOUD:')}>
+            {busy ? 'Verifying…' : 'Connect with code'}
+          </button>
+        </form>
+      )}
+    </div>
+  );
 }
 
 function Brand({compact=false}:{compact?:boolean}){return <div className={compact?'brand compact':'brand'}><div className="brand-mark">HR</div><div><strong>Hardware Retail</strong><span>Management System</span></div></div>}

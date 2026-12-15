@@ -18,7 +18,9 @@ on:
       - feature/integration-testing-phase7
     paths:
       - "src/desktop/**"
+      - "src/lib/**"
       - "src-tauri/**"
+      - "firebase-applet-config.json"
       - "desktop.html"
       - "desktop/**"
       - "package.json"

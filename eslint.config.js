@@ -1,8 +1,10 @@
 import js from '@eslint/js';
 import tseslint from 'typescript-eslint';
+import firebaseRulesPlugin from '@firebase/eslint-plugin-security-rules';
 
 export default tseslint.config(
-  { ignores: ['dist', 'src-tauri', 'vendor'] },
+  { ignores: ['dist/**/*', 'dist-desktop/**/*', 'src-tauri', 'vendor'] },
+  firebaseRulesPlugin.configs['flat/recommended'],
   {
     extends: [js.configs.recommended, ...tseslint.configs.recommended],
     files: ['src/**/*.{ts,tsx}', 'backend/**/*.ts', 'server.ts'],
@@ -16,3 +18,4 @@ export default tseslint.config(
     },
   }
 );
+

@@ -16,8 +16,11 @@
   "dependencies": {
     "@appdeploy/client": "file:./vendor/appdeploy-client",
     "@appdeploy/sdk": "file:./vendor/appdeploy-sdk",
+    "@firebase/eslint-plugin-security-rules": "^0.0.2",
     "@tauri-apps/api": "^2.0.0",
     "express": "^4.21.2",
+    "firebase": "^13.4.0",
+    "firebase-admin": "^14.6.0",
     "lucide-react": "^0.469.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"

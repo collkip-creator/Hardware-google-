@@ -174,6 +174,12 @@ td { color:#3d4d42; }
 .device-sync-status { display:flex; flex-direction:column; gap:5px; padding:15px; margin:15px 0; border-radius:10px; background:#f3f8f4; border:1px solid #dce9df; }
 .device-sync-status strong { color:#214d36; font-size:13px; }
 .device-sync-status span,.device-sync-status small { color:#718078; font-size:11px; }
+.cloud-account-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
+.pair-device-card .cloud-account-actions button { width:auto; margin-top:0; }
+.cloud-waiting-box { margin-top:12px; padding:12px; border:1px solid #d5e5d9; border-radius:9px; background:#f2f7f3; }
+.cloud-waiting-box p { margin:0 0 8px; color:#2b4a38; font-size:11px; }
+.helper-hint { color:#9c6b17 !important; font-size:11px; margin:0 0 8px; }
+.device-actions { display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
 
 
 /* Offline point of sale */

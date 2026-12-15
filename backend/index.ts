@@ -21,7 +21,10 @@ const desktopTokenTable = 'desktop_device_tokens_global';
 const softwareOwnerEmail = 'collkip@gmail.com';
 const desktopLicenceTable = 'desktop_licences_global';
 function isSoftwareOwner(ctx: any) {
-  return String(ctx.user?.email || '').trim().toLowerCase() === softwareOwnerEmail;
+  return (
+    ctx.user?.emailVerified === true &&
+    String(ctx.user?.email || '').trim().toLowerCase() === softwareOwnerEmail
+  );
 }
 function licenceIsUsable(licence: any) {
   return Boolean(licence && licence.status === 'active' &&

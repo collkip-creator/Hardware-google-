@@ -1,15 +1,29 @@
+mod firestore;
+
 use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2,
 };
-use rand_core::OsRng;
+use rand_core::{OsRng, RngCore};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
-use std::{fs, path::PathBuf, sync::Mutex};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    io::{Read, Write},
+    net::TcpListener,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
+    time::Duration,
+};
 use tauri::Manager;
 use uuid::Uuid;
 
 struct LocalDatabase(Mutex<Connection>);
+struct CloudConnectState(AtomicU64);
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1905,7 +1919,19 @@ fn list_devices(database:tauri::State<'_,LocalDatabase>,actor_id:String)->Result
 }
 
 
-const DESKTOP_API_BASE: &str = "https://api-v2.appdeploy.ai/app/hardware-retail-management-system-84id5j/api";
+const PORTAL_BASE_URL: &str = match option_env!("HRMS_PORTAL_URL") {
+    Some(url) => url,
+    None => "https://ais-pre-akjceziswwe5mk5umtp3ti-415526218247.europe-west2.run.app",
+};
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct CloudConnectionStatus {
+    connected: bool,
+    uid: Option<String>,
+    email: Option<String>,
+    name: Option<String>,
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1948,6 +1974,423 @@ fn write_sync_value(connection: &Connection, key: &str, value: &str) -> Result<(
     Ok(())
 }
 
+async fn complete_cloud_connect_from_code(
+    db_mutex: &Mutex<Connection>,
+    cloud_code: &str,
+) -> Result<CloudConnectionStatus, String> {
+    let (refresh_token, _, _, _) = firestore::decode_cloud_connect_code(cloud_code)?;
+    let cfg = firestore::firebase_config()?;
+    let client = firestore::build_client(20)?;
+    let (id_token, next_refresh, expires_in, _) =
+        firestore::exchange_refresh_token(&client, &cfg, &refresh_token).await?;
+    let (uid, email, name, email_verified) =
+        firestore::verify_account_via_id_token(&client, &cfg, &id_token).await?;
+    if !email_verified {
+        return Err("A verified Google email address is required.".into());
+    }
+    let exp_at = firestore::unix_now_secs().saturating_add(expires_in);
+    {
+        let connection = db_mutex.lock().map_err(|_| "Local database is busy".to_string())?;
+        write_sync_value(&connection, "cloud_refresh_token", &next_refresh)?;
+        write_sync_value(&connection, "cloud_id_token", &id_token)?;
+        write_sync_value(&connection, "cloud_id_token_expires_at", &exp_at.to_string())?;
+        write_sync_value(&connection, "cloud_uid", &uid)?;
+        write_sync_value(&connection, "cloud_email", &email)?;
+        write_sync_value(&connection, "cloud_name", &name)?;
+    }
+    Ok(CloudConnectionStatus {
+        connected: true,
+        uid: Some(uid),
+        email: Some(email),
+        name: Some(name),
+    })
+}
+
+fn open_system_browser(url: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+#[tauri::command]
+fn get_cloud_connection_status(
+    database: tauri::State<'_, LocalDatabase>,
+) -> Result<CloudConnectionStatus, String> {
+    let connection = database.0.lock().map_err(|_| "Local database is busy".to_string())?;
+    let refresh = read_sync_value(&connection, "cloud_refresh_token")?.unwrap_or_default();
+    let uid = read_sync_value(&connection, "cloud_uid")?.filter(|s| !s.is_empty());
+    let email = read_sync_value(&connection, "cloud_email")?.filter(|s| !s.is_empty());
+    let name = read_sync_value(&connection, "cloud_name")?.filter(|s| !s.is_empty());
+    let connected = !refresh.trim().is_empty() && uid.is_some();
+    Ok(CloudConnectionStatus {
+        connected,
+        uid: if connected { uid } else { None },
+        email: if connected { email } else { None },
+        name: if connected { name } else { None },
+    })
+}
+
+#[tauri::command]
+async fn complete_desktop_cloud_connect(
+    database: tauri::State<'_, LocalDatabase>,
+    cloud_code: String,
+) -> Result<CloudConnectionStatus, String> {
+    complete_cloud_connect_from_code(&database.0, &cloud_code).await
+}
+
+#[tauri::command]
+fn disconnect_desktop_cloud_account(
+    database: tauri::State<'_, LocalDatabase>,
+) -> Result<(), String> {
+    let connection = database.0.lock().map_err(|_| "Local database is busy".to_string())?;
+    for key in [
+        "cloud_refresh_token",
+        "cloud_id_token",
+        "cloud_id_token_expires_at",
+        "cloud_uid",
+        "cloud_email",
+        "cloud_name",
+    ] {
+        connection
+            .execute("DELETE FROM sync_state WHERE key=?1", [key])
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn start_desktop_google_connect(
+    app: tauri::AppHandle,
+    connect_state: tauri::State<'_, CloudConnectState>,
+) -> Result<serde_json::Value, String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("Could not start the local browser sign-in listener: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("Could not inspect the local listener port: {e}"))?
+        .port();
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("Could not configure the local listener: {e}"))?;
+
+    let state = Uuid::new_v4().simple().to_string();
+    let seq = connect_state.0.fetch_add(1, Ordering::SeqCst) + 1;
+    let auth_url = format!("{PORTAL_BASE_URL}/?desktop_connect=1&port={port}&state={state}");
+    open_system_browser(&auth_url);
+
+    let expected_state = state.clone();
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(180);
+        let cors = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Allow-Private-Network: true\r\n";
+        while std::time::Instant::now() < deadline {
+            if app.state::<CloudConnectState>().0.load(Ordering::SeqCst) != seq {
+                break;
+            }
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut header_end: Option<usize> = None;
+                    let mut content_len: usize = 0;
+                    while buf.len() < 65536 {
+                        match stream.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if header_end.is_none() {
+                                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                        let end = pos + 4;
+                                        header_end = Some(end);
+                                        let hdr_str = String::from_utf8_lossy(&buf[..end]);
+                                        for line in hdr_str.lines() {
+                                            if let Some((k, v)) = line.split_once(':') {
+                                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                                    content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(end) = header_end {
+                                    if buf.len() >= end + content_len {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+
+                    let end = header_end.unwrap_or(buf.len());
+                    let header_text = String::from_utf8_lossy(&buf[..end]);
+                    let first_line = header_text.lines().next().unwrap_or("");
+                    if first_line.starts_with("OPTIONS ") {
+                        let resp = format!(
+                            "HTTP/1.1 204 No Content\r\n{cors}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                        continue;
+                    }
+
+                    if first_line.starts_with("POST /callback") {
+                        let body_slice = &buf[end..buf.len().min(end + content_len)];
+                        let parsed: Result<serde_json::Value, _> = serde_json::from_slice(body_slice);
+                        let outcome = match parsed {
+                            Ok(payload) => {
+                                let got_state = payload.get("state").and_then(|v| v.as_str()).unwrap_or("");
+                                let code = payload.get("code").and_then(|v| v.as_str()).unwrap_or("");
+                                if got_state != expected_state || code.is_empty() {
+                                    Err("Invalid desktop connection state.".to_string())
+                                } else {
+                                    let db_state = app.state::<LocalDatabase>();
+                                    tauri::async_runtime::block_on(
+                                        complete_cloud_connect_from_code(&db_state.0, code),
+                                    )
+                                    .map(|_| ())
+                                }
+                            }
+                            Err(_) => Err("Invalid callback payload.".to_string()),
+                        };
+                        match outcome {
+                            Ok(()) => {
+                                let json_body = r#"{"ok":true}"#;
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\n{cors}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
+                                    json_body.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                                let _ = stream.flush();
+                                break;
+                            }
+                            Err(err) => {
+                                let json_body = serde_json::json!({ "error": err }).to_string();
+                                let resp = format!(
+                                    "HTTP/1.1 400 Bad Request\r\n{cors}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
+                                    json_body.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                                let _ = stream.flush();
+                            }
+                        }
+                    } else {
+                        let resp = format!(
+                            "HTTP/1.1 404 Not Found\r\n{cors}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    Ok(serde_json::json!({ "authUrl": auth_url, "port": port, "state": state }))
+}
+
+fn evaluate_licence_fields(fields: &serde_json::Value) -> (bool, String, Option<String>) {
+    let status = fields.get("status").and_then(|v| v.as_str()).unwrap_or("none");
+    let starts_at = fields.get("startsAt").and_then(|v| v.as_str()).unwrap_or("");
+    let expires_at = fields.get("expiresAt").and_then(|v| v.as_str()).unwrap_or("");
+    if status == "suspended" {
+        return (
+            false,
+            "suspended".into(),
+            Some("Your business licence is suspended. Contact Collkip to restore full access.".into()),
+        );
+    }
+    if status == "revoked" {
+        return (
+            false,
+            "revoked".into(),
+            Some("Your business licence has been revoked. Contact Collkip or enter a replacement licence key.".into()),
+        );
+    }
+    if status == "replaced" {
+        return (
+            false,
+            "replaced".into(),
+            Some("This licence key has been replaced. Enter the replacement licence key.".into()),
+        );
+    }
+    if status != "active" {
+        return (
+            false,
+            status.to_string(),
+            Some("This licence is not active.".into()),
+        );
+    }
+    if !starts_at.is_empty() && firestore::is_timestamp_in_future(starts_at) {
+        return (
+            false,
+            "pending".into(),
+            Some("This licence start date has not arrived yet.".into()),
+        );
+    }
+    if !expires_at.is_empty() && firestore::is_timestamp_in_past(expires_at) {
+        return (
+            false,
+            "expired".into(),
+            Some("Your business licence has expired. Renew or enter a replacement licence key.".into()),
+        );
+    }
+    (true, "active".into(), None)
+}
+
+fn cache_licence_fields(
+    connection: &Connection,
+    fields: &serde_json::Value,
+    key_hash: &str,
+    licence_status: &str,
+) -> Result<(), String> {
+    let licence_id = fields
+        .get("licenceId")
+        .and_then(|v| v.as_str())
+        .or_else(|| fields.get("id").and_then(|v| v.as_str()))
+        .unwrap_or("");
+    let plan = fields.get("plan").and_then(|v| v.as_str()).unwrap_or("");
+    let expires_at = fields.get("expiresAt").and_then(|v| v.as_str()).unwrap_or("");
+    let device_limit = fields.get("deviceLimit").and_then(|v| v.as_i64()).unwrap_or(1).to_string();
+    let branch_limit = fields.get("branchLimit").and_then(|v| v.as_i64()).unwrap_or(1).to_string();
+    let business_id = fields.get("businessId").and_then(|v| v.as_str()).unwrap_or("");
+    let business_name = fields.get("businessName").and_then(|v| v.as_str()).unwrap_or("");
+    let business_user_id = fields.get("businessUserId").and_then(|v| v.as_str()).unwrap_or("");
+
+    write_sync_value(connection, "licence_id", licence_id)?;
+    if !key_hash.is_empty() {
+        write_sync_value(connection, "licence_key_hash", key_hash)?;
+    }
+    write_sync_value(connection, "licence_status", licence_status)?;
+    write_sync_value(connection, "licence_plan", plan)?;
+    write_sync_value(connection, "licence_expires_at", expires_at)?;
+    write_sync_value(connection, "licence_device_limit", &device_limit)?;
+    write_sync_value(connection, "licence_branch_limit", &branch_limit)?;
+    if !business_id.is_empty() {
+        write_sync_value(connection, "business_id", business_id)?;
+    }
+    if !business_name.is_empty() {
+        write_sync_value(connection, "business_name", business_name)?;
+    }
+    if !business_user_id.is_empty() {
+        write_sync_value(connection, "business_user_id", business_user_id)?;
+        write_sync_value(connection, "tenant_id", &firestore::tenant_id_for(business_user_id))?;
+    }
+    Ok(())
+}
+
+async fn resolve_remote_licence_doc(
+    client: &reqwest::Client,
+    cfg: &firestore::FirebaseConfig,
+    session: &firestore::CloudAuthSession,
+    licence_key_hash: &str,
+    business_user_id: &str,
+) -> Result<(String, serde_json::Value), String> {
+    if !licence_key_hash.is_empty() {
+        match firestore::get_document(
+            client,
+            cfg,
+            &session.id_token,
+            &format!("licence_activations/{licence_key_hash}"),
+        )
+        .await?
+        {
+            firestore::GetDocResult::Found(doc) => {
+                return Ok((licence_key_hash.to_string(), doc.fields));
+            }
+            firestore::GetDocResult::NotFound => {
+                return Err("The licence record could not be found in Cloud Firestore.".into());
+            }
+            firestore::GetDocResult::PermissionDenied(_) => {
+                return Err("This Google account is not authorised to check this business licence.".into());
+            }
+        }
+    }
+
+    if business_user_id == session.uid || business_user_id.is_empty() {
+        let docs = firestore::run_field_equals_query(
+            client,
+            cfg,
+            &session.id_token,
+            None,
+            "licence_activations",
+            "businessUserId",
+            serde_json::json!(session.uid),
+            10,
+        )
+        .await?;
+        if let Some(best) = docs
+            .iter()
+            .find(|d| d.fields.get("status").and_then(|v| v.as_str()) == Some("active"))
+            .or_else(|| docs.first())
+        {
+            let hash = best
+                .fields
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            return Ok((hash, best.fields.clone()));
+        }
+    }
+
+    Err("No licence record is linked to this computer yet.".into())
+}
+
+fn device_write_for_tenant(
+    cfg: &firestore::FirebaseConfig,
+    tenant_id: &str,
+    owner_user_id: &str,
+    device_id: &str,
+    device_name: &str,
+    owner_device: bool,
+    licence_id: &str,
+    licence_key_hash: &str,
+    now_iso: &str,
+    already_exists: bool,
+) -> serde_json::Value {
+    let device_path = format!("tenants/{tenant_id}/desktop_devices/{device_id}");
+    if already_exists {
+        let mut fields = serde_json::Map::new();
+        fields.insert("deviceName".into(), serde_json::json!(device_name));
+        fields.insert("licenceId".into(), serde_json::json!(licence_id));
+        fields.insert("licenceKeyHash".into(), serde_json::json!(licence_key_hash));
+        fields.insert("status".into(), serde_json::json!("active"));
+        fields.insert("lastSeenAt".into(), serde_json::json!(now_iso));
+        firestore::build_update_write(cfg, &device_path, &fields, None)
+    } else {
+        let mut fields = serde_json::Map::new();
+        fields.insert("id".into(), serde_json::json!(device_id));
+        fields.insert("ownerUserId".into(), serde_json::json!(owner_user_id));
+        fields.insert("userId".into(), serde_json::json!(owner_user_id));
+        fields.insert("deviceId".into(), serde_json::json!(device_id));
+        fields.insert("deviceName".into(), serde_json::json!(device_name));
+        fields.insert("deviceType".into(), serde_json::json!("Windows desktop"));
+        fields.insert("ownerDevice".into(), serde_json::json!(owner_device));
+        fields.insert("licenceId".into(), serde_json::json!(licence_id));
+        fields.insert("licenceKeyHash".into(), serde_json::json!(licence_key_hash));
+        fields.insert("status".into(), serde_json::json!("active"));
+        fields.insert("lastSeenAt".into(), serde_json::json!(now_iso));
+        firestore::build_create_write(cfg, &device_path, &fields)
+    }
+}
+
 #[tauri::command]
 async fn activate_desktop_licence(
     database: tauri::State<'_, LocalDatabase>,
@@ -1955,126 +2398,303 @@ async fn activate_desktop_licence(
     device_name: String,
     actor_staff_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    let (device_id, existing_token, owner_device, existing_business_id, existing_licence_id, password_hash) = {
+    let (
+        device_id,
+        existing_paired,
+        owner_device,
+        existing_business_id,
+        existing_licence_id,
+        existing_licence_key_hash,
+        existing_business_user_id,
+        password_hash,
+    ) = {
         let connection = database.0.lock().map_err(|_| "Local database is busy".to_string())?;
-        let id: String = connection.query_row("SELECT value FROM app_meta WHERE key='device_id'", [], |row| row.get(0)).map_err(|e| e.to_string())?;
-        let business_id: Option<String> = connection.query_row(
-            "SELECT id FROM businesses ORDER BY created_at LIMIT 1", [], |row| row.get(0)
-        ).optional().map_err(|e| e.to_string())?;
-        let token = read_sync_value(&connection, "device_token")?;
+        let id: String = connection
+            .query_row("SELECT value FROM app_meta WHERE key='device_id'", [], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        let business_id: Option<String> = connection
+            .query_row("SELECT id FROM businesses ORDER BY created_at LIMIT 1", [], |row| row.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let tenant_id = read_sync_value(&connection, "tenant_id")?.unwrap_or_default();
+        let legacy_token = read_sync_value(&connection, "device_token")?.unwrap_or_default();
+        let paired = !tenant_id.is_empty() || !legacy_token.is_empty();
         let owner = read_sync_value(&connection, "owner_device")?.unwrap_or_default() == "true";
         let licence_id = read_sync_value(&connection, "licence_id")?.unwrap_or_default();
+        let key_hash = read_sync_value(&connection, "licence_key_hash")?.unwrap_or_default();
+        let business_uid = read_sync_value(&connection, "business_user_id")?.unwrap_or_default();
         let hash = if let Some(actor_id) = actor_staff_id.as_deref() {
-            connection.query_row(
-                "SELECT a.password_hash FROM staff_accounts a
-                 JOIN staff_profiles p ON p.id=a.staff_profile_id
-                 WHERE p.id=?1 AND p.role='Business Owner' AND p.status='active' AND a.status='active'",
-                [actor_id], |row| row.get::<_, String>(0)
-            ).optional().map_err(|e| e.to_string())?
-        } else { None };
-        (id, token, owner, business_id, licence_id, hash)
+            connection
+                .query_row(
+                    "SELECT a.password_hash FROM staff_accounts a
+                     JOIN staff_profiles p ON p.id=a.staff_profile_id
+                     WHERE p.id=?1 AND p.role='Business Owner' AND p.status='active' AND a.status='active'",
+                    [actor_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+        } else {
+            None
+        };
+        (id, paired, owner, business_id, licence_id, key_hash, business_uid, hash)
     };
+
     let key = licence_key.trim().to_uppercase();
-    if key.len() < 12 || key.len() > 100 || !key.starts_with("HRMS-") { return Err("Enter a valid licence key.".into()); }
-    let attaching_existing = existing_token.is_some();
-    let replacing_existing = attaching_existing && !existing_licence_id.is_empty();
+    if key.len() < 12 || key.len() > 100 || !key.starts_with("HRMS-") {
+        return Err("Enter a valid licence key.".into());
+    }
+    let replacing_existing = existing_paired && !existing_licence_id.is_empty();
     if replacing_existing && (actor_staff_id.is_none() || password_hash.is_none()) {
         return Err("Sign in as the Business Owner before replacing the licence.".into());
     }
-    if attaching_existing && !replacing_existing && !owner_device {
+    if existing_paired && !replacing_existing && !owner_device {
         return Err("This computer is not the primary setup computer for initial licence activation.".into());
     }
-    let endpoint = if replacing_existing { "replace" } else if attaching_existing { "attach" } else { "activate" };
-    let mut payload = serde_json::json!({
-        "licenceKey": key,
-        "deviceId": device_id,
-        "deviceName": device_name.trim(),
-        "businessId": existing_business_id
+
+    let cfg = firestore::firebase_config()?;
+    let client = firestore::build_client(30)?;
+    let session = firestore::get_valid_cloud_session(&database.0, &client, &cfg).await?;
+    if !existing_business_user_id.is_empty() && existing_business_user_id != session.uid {
+        return Err("Sign in with the same Google account that owns this business workspace before replacing the licence.".into());
+    }
+
+    let key_hash = firestore::sha256_hex(&key);
+    let tenant_id = firestore::tenant_id_for(&session.uid);
+    let act_path = format!("licence_activations/{key_hash}");
+    let doc = match firestore::get_document(&client, &cfg, &session.id_token, &act_path).await? {
+        firestore::GetDocResult::Found(d) => d,
+        firestore::GetDocResult::NotFound => return Err("The licence key is invalid.".into()),
+        firestore::GetDocResult::PermissionDenied(_) => {
+            return Err("This licence key is already activated on a different Google account or is unavailable.".into());
+        }
+    };
+
+    let lic_status = doc.fields.get("status").and_then(|v| v.as_str()).unwrap_or("");
+    let lic_uid = doc.fields.get("businessUserId").and_then(|v| v.as_str()).unwrap_or("");
+    let licence_id = doc.fields.get("licenceId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let business_name = doc.fields.get("businessName").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let plan = doc.fields.get("plan").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let expires_at = doc.fields.get("expiresAt").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let device_limit = doc.fields.get("deviceLimit").and_then(|v| v.as_i64()).unwrap_or(1);
+    let branch_limit = doc.fields.get("branchLimit").and_then(|v| v.as_i64()).unwrap_or(1);
+
+    if licence_id.is_empty() {
+        return Err("The licence record is incomplete.".into());
+    }
+    if lic_status == "suspended" {
+        return Err("This licence key is suspended. Contact Collkip.".into());
+    }
+    if lic_status == "revoked" {
+        return Err("This licence key has been revoked. Contact Collkip.".into());
+    }
+    if lic_status == "replaced" {
+        return Err("This licence key has already been replaced.".into());
+    }
+    if !expires_at.is_empty() && firestore::is_timestamp_in_past(&expires_at) {
+        return Err("This licence key has expired.".into());
+    }
+    if lic_status != "issued" && lic_status != "active" {
+        return Err("The licence key is invalid.".into());
+    }
+    if lic_status == "issued" && !lic_uid.is_empty() {
+        return Err("This licence key is already assigned to another business.".into());
+    }
+    if lic_status == "active" && lic_uid != session.uid {
+        return Err("This licence key is already activated by a different Google account.".into());
+    }
+
+    let existing_devices = firestore::list_collection(
+        &client,
+        &cfg,
+        &session.id_token,
+        &format!("tenants/{tenant_id}/desktop_devices"),
+        100,
+    )
+    .await?;
+    let this_device_exists = existing_devices.iter().any(|d| {
+        d.fields.get("deviceId").and_then(|v| v.as_str()) == Some(device_id.as_str())
+            || d.name.ends_with(&format!("/{device_id}"))
     });
-    if replacing_existing {
-        payload["actorStaffId"] = serde_json::json!(actor_staff_id);
-        payload["passwordHash"] = serde_json::json!(password_hash);
+    let active_device_count = existing_devices
+        .iter()
+        .filter(|d| d.fields.get("status").and_then(|v| v.as_str()) == Some("active"))
+        .count() as i64;
+    if !this_device_exists && active_device_count >= device_limit {
+        return Err(format!(
+            "This licence allows up to {device_limit} computer(s). Increase the device limit in the portal before activating another computer."
+        ));
     }
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build()
-        .map_err(|e| format!("Could not initialise the licence connection: {e}"))?;
-    let request = client.post(format!("{DESKTOP_API_BASE}/desktop/licences/{endpoint}")).json(&payload);
-    let response = if let Some(token) = existing_token.as_deref() {
-        request.bearer_auth(token).send().await
-    } else {
-        request.send().await
-    }.map_err(|e| format!("Could not reach the licence activation service. Check the internet connection and allow api-v2.appdeploy.ai through any firewall or proxy. Details: {e}"))?;
-    let status = response.status();
-    let body: serde_json::Value = response.json().await.map_err(|e| e.to_string())?;
-    if !status.is_success() {
-        return Err(body.get("error").and_then(|v| v.as_str()).unwrap_or("Licence activation failed.").to_string());
+
+    let now_iso = firestore::now_iso_utc();
+    let business_id = doc
+        .fields
+        .get("businessId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(existing_business_id)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let next_owner_device = if existing_paired { owner_device } else { true };
+    let safe_device_name = {
+        let trimmed = device_name.trim();
+        if trimmed.is_empty() { "Windows desktop" } else { trimmed }
+    };
+
+    let mut writes = Vec::new();
+    if replacing_existing
+        && !existing_licence_key_hash.is_empty()
+        && existing_licence_key_hash != key_hash
+    {
+        let old_path = format!("licence_activations/{existing_licence_key_hash}");
+        if let firestore::GetDocResult::Found(old_doc) =
+            firestore::get_document(&client, &cfg, &session.id_token, &old_path).await?
+        {
+            let old_uid = old_doc.fields.get("businessUserId").and_then(|v| v.as_str()).unwrap_or("");
+            let old_status = old_doc.fields.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            if old_uid == session.uid && matches!(old_status, "active" | "suspended" | "revoked") {
+                let mut old_fields = serde_json::Map::new();
+                old_fields.insert("status".into(), serde_json::json!("replaced"));
+                old_fields.insert("businessUserId".into(), serde_json::Value::Null);
+                old_fields.insert("businessId".into(), serde_json::Value::Null);
+                old_fields.insert("replacedAt".into(), serde_json::json!(now_iso));
+                old_fields.insert("replacedByLicenceId".into(), serde_json::json!(licence_id));
+                writes.push(firestore::build_update_write(
+                    &cfg,
+                    &old_path,
+                    &old_fields,
+                    old_doc.update_time.as_deref(),
+                ));
+            }
+        }
     }
-    let token = body.get("deviceToken").and_then(|v| v.as_str())
-        .or(existing_token.as_deref())
-        .ok_or_else(|| "The activation service did not issue a device credential.".to_string())?;
-    let owner_value = body.get("ownerDevice").and_then(|v| v.as_bool()).unwrap_or(owner_device || !attaching_existing);
-    let connection = database.0.lock().map_err(|_| "Local database is busy".to_string())?;
-    write_sync_value(&connection, "device_token", token)?;
-    write_sync_value(&connection, "owner_device", if owner_value { "true" } else { "false" })?;
-    write_sync_value(&connection, "licence_id", body.get("id").and_then(|v| v.as_str()).unwrap_or(""))?;
-    write_sync_value(&connection, "licence_expires_at", body.get("expiresAt").and_then(|v| v.as_str()).unwrap_or(""))?;
-    write_sync_value(&connection, "licence_status", "active")?;
-    write_sync_value(&connection, "business_id", body.get("businessId").and_then(|v| v.as_str()).unwrap_or(""))?;
-    Ok(body)
+
+    if lic_status == "issued" {
+        let mut act_fields = serde_json::Map::new();
+        act_fields.insert("status".into(), serde_json::json!("active"));
+        act_fields.insert("businessUserId".into(), serde_json::json!(session.uid));
+        act_fields.insert("businessId".into(), serde_json::json!(business_id));
+        act_fields.insert("primaryDeviceId".into(), serde_json::json!(device_id));
+        act_fields.insert("activatedAt".into(), serde_json::json!(now_iso));
+        writes.push(firestore::build_update_write(
+            &cfg,
+            &act_path,
+            &act_fields,
+            doc.update_time.as_deref(),
+        ));
+    }
+
+    writes.push(device_write_for_tenant(
+        &cfg,
+        &tenant_id,
+        &session.uid,
+        &device_id,
+        safe_device_name,
+        next_owner_device,
+        &licence_id,
+        &key_hash,
+        &now_iso,
+        this_device_exists,
+    ));
+
+    firestore::commit_writes(&client, &cfg, &session.id_token, writes).await?;
+
+    {
+        let connection = database.0.lock().map_err(|_| "Local database is busy".to_string())?;
+        write_sync_value(&connection, "tenant_id", &tenant_id)?;
+        write_sync_value(&connection, "business_user_id", &session.uid)?;
+        write_sync_value(
+            &connection,
+            "owner_device",
+            if next_owner_device { "true" } else { "false" },
+        )?;
+        write_sync_value(&connection, "licence_id", &licence_id)?;
+        write_sync_value(&connection, "licence_key_hash", &key_hash)?;
+        write_sync_value(&connection, "licence_status", "active")?;
+        write_sync_value(&connection, "licence_plan", &plan)?;
+        write_sync_value(&connection, "licence_expires_at", &expires_at)?;
+        write_sync_value(&connection, "licence_device_limit", &device_limit.to_string())?;
+        write_sync_value(&connection, "licence_branch_limit", &branch_limit.to_string())?;
+        write_sync_value(&connection, "business_id", &business_id)?;
+        write_sync_value(&connection, "business_name", &business_name)?;
+    }
+
+    Ok(serde_json::json!({
+        "id": licence_id,
+        "businessId": business_id,
+        "businessName": business_name,
+        "plan": plan,
+        "expiresAt": if expires_at.is_empty() { serde_json::Value::Null } else { serde_json::json!(expires_at) },
+        "deviceLimit": device_limit,
+        "branchLimit": branch_limit,
+        "ownerDevice": next_owner_device,
+        "status": "active"
+    }))
 }
 
 #[tauri::command]
 async fn get_device_sync_status(database: tauri::State<'_, LocalDatabase>) -> Result<DeviceSyncStatus, String> {
-    let (token, owner, licence_id, last, cached_status) = {
+    let (paired, owner, licence_id, licence_key_hash, business_user_id, last, cached_status, cached_expires, has_cloud_auth) = {
         let connection = database.0.lock().map_err(|_| "Local database is busy".to_string())?;
+        let tenant_id = read_sync_value(&connection, "tenant_id")?.unwrap_or_default();
+        let legacy_token = read_sync_value(&connection, "device_token")?.unwrap_or_default();
+        let has_auth = !read_sync_value(&connection, "cloud_refresh_token")?.unwrap_or_default().is_empty();
         (
-            read_sync_value(&connection, "device_token")?,
+            !tenant_id.is_empty() || !legacy_token.is_empty(),
             read_sync_value(&connection, "owner_device")?.unwrap_or_default() == "true",
             read_sync_value(&connection, "licence_id")?.unwrap_or_default(),
+            read_sync_value(&connection, "licence_key_hash")?.unwrap_or_default(),
+            read_sync_value(&connection, "business_user_id")?.unwrap_or_default(),
             read_sync_value(&connection, "last_sync_at")?,
             read_sync_value(&connection, "licence_status")?.unwrap_or_default(),
+            read_sync_value(&connection, "licence_expires_at")?.unwrap_or_default(),
+            has_auth,
         )
     };
-    let mut licence_active = !licence_id.is_empty() && (cached_status.is_empty() || cached_status == "active");
-    let mut licence_status = if !cached_status.is_empty() {
+
+    let locally_expired = !cached_expires.is_empty() && firestore::is_timestamp_in_past(&cached_expires);
+    let mut licence_status = if locally_expired && !licence_id.is_empty() {
+        "expired".to_string()
+    } else if !cached_status.is_empty() {
         cached_status.clone()
-    } else if licence_active {
+    } else if !licence_id.is_empty() {
         "active".to_string()
     } else {
         "none".to_string()
     };
-    let mut licence_message: Option<String> = None;
-    if let Some(token_value) = token.as_deref() {
-        if let Ok(client) = reqwest::Client::builder().timeout(std::time::Duration::from_secs(12)).build() {
-            if let Ok(response) = client.get(format!("{DESKTOP_API_BASE}/desktop/licences/status")).bearer_auth(token_value).send().await {
-                if response.status().is_success() {
-                    if let Ok(body) = response.json::<serde_json::Value>().await {
-                        licence_active = body["licenceActive"].as_bool().unwrap_or(false);
-                        licence_status = body["status"].as_str().unwrap_or("none").to_string();
-                        licence_message = body["message"].as_str().map(str::to_string);
-                        if let Ok(connection) = database.0.lock() {
-                            let licence_id = body["licenceId"].as_str().or(body["id"].as_str()).unwrap_or("");
-                            let plan = body["plan"].as_str().unwrap_or("");
-                            let expires_at = body["expiresAt"].as_str().unwrap_or("");
-                            let device_limit = body["deviceLimit"].as_i64().unwrap_or(1).to_string();
-                            let branch_limit = body["branchLimit"].as_i64().unwrap_or(1).to_string();
-                            let business_id = body["businessId"].as_str().unwrap_or("");
-                            let business_name = body["businessName"].as_str().unwrap_or("");
-                            let _ = write_sync_value(&connection, "licence_id", licence_id);
-                            let _ = write_sync_value(&connection, "licence_status", &licence_status);
-                            let _ = write_sync_value(&connection, "licence_plan", plan);
-                            let _ = write_sync_value(&connection, "licence_expires_at", expires_at);
-                            let _ = write_sync_value(&connection, "licence_device_limit", &device_limit);
-                            let _ = write_sync_value(&connection, "licence_branch_limit", &branch_limit);
-                            let _ = write_sync_value(&connection, "business_id", business_id);
-                            let _ = write_sync_value(&connection, "business_name", business_name);
-                        }
+    let mut licence_active = !licence_id.is_empty() && licence_status == "active" && !locally_expired;
+    let mut licence_message: Option<String> = if locally_expired {
+        Some("Your business licence has expired. Renew or enter a replacement licence key.".into())
+    } else {
+        None
+    };
+
+    if paired && has_cloud_auth {
+        if let (Ok(cfg), Ok(client)) = (firestore::firebase_config(), firestore::build_client(12)) {
+            if let Ok(session) = firestore::get_valid_cloud_session(&database.0, &client, &cfg).await {
+                if let Ok((resolved_hash, fields)) = resolve_remote_licence_doc(
+                    &client,
+                    &cfg,
+                    &session,
+                    &licence_key_hash,
+                    &business_user_id,
+                )
+                .await
+                {
+                    let (active, status, msg) = evaluate_licence_fields(&fields);
+                    licence_active = active;
+                    licence_status = status.clone();
+                    licence_message = msg;
+                    if let Ok(connection) = database.0.lock() {
+                        let _ = cache_licence_fields(&connection, &fields, &resolved_hash, &status);
                     }
                 }
             }
         }
     }
+
     Ok(DeviceSyncStatus {
-        paired: token.is_some(),
+        paired,
         owner_device: owner,
         licence_active,
         licence_status,
@@ -2083,64 +2703,47 @@ async fn get_device_sync_status(database: tauri::State<'_, LocalDatabase>) -> Re
     })
 }
 
-
 #[tauri::command]
 async fn refresh_desktop_licence_status(
     database: tauri::State<'_, LocalDatabase>,
 ) -> Result<DeviceSyncStatus, String> {
-    let (token, owner, last) = {
+    let (paired, owner, licence_key_hash, business_user_id, last) = {
         let connection = database.0.lock().map_err(|_| "Local database is busy".to_string())?;
+        let tenant_id = read_sync_value(&connection, "tenant_id")?.unwrap_or_default();
+        let legacy_token = read_sync_value(&connection, "device_token")?.unwrap_or_default();
+        let is_paired = !tenant_id.is_empty() || !legacy_token.is_empty();
+        if !is_paired {
+            return Err("This computer is not paired with a licensed business.".to_string());
+        }
         (
-            read_sync_value(&connection, "device_token")?
-                .ok_or_else(|| "This computer is not paired with a licensed business.".to_string())?,
+            is_paired,
             read_sync_value(&connection, "owner_device")?.unwrap_or_default() == "true",
+            read_sync_value(&connection, "licence_key_hash")?.unwrap_or_default(),
+            read_sync_value(&connection, "business_user_id")?.unwrap_or_default(),
             read_sync_value(&connection, "last_sync_at")?,
         )
     };
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("Could not initialise the licence connection: {e}"))?;
-    let response = client
-        .get(format!("{DESKTOP_API_BASE}/desktop/licences/status"))
-        .bearer_auth(&token)
-        .send()
-        .await
-        .map_err(|e| format!("Could not refresh licence status. Check the internet connection and try again. Details: {e}"))?;
-    let http_status = response.status();
-    let body: serde_json::Value = response.json().await
-        .map_err(|e| format!("The licence service returned an unreadable response: {e}"))?;
-    if !http_status.is_success() {
-        return Err(body.get("error").and_then(|v| v.as_str())
-            .unwrap_or("The licence status could not be refreshed.").to_string());
-    }
-
-    let licence_active = body["licenceActive"].as_bool().unwrap_or(false);
-    let licence_status = body["status"].as_str().unwrap_or("none").to_string();
-    let licence_message = body["message"].as_str().map(str::to_string);
-    let expires_at = body["expiresAt"].as_str().unwrap_or("");
-    let licence_id = body["licenceId"].as_str().or(body["id"].as_str()).unwrap_or("");
-    let plan = body["plan"].as_str().unwrap_or("");
-    let device_limit = body["deviceLimit"].as_i64().unwrap_or(1).to_string();
-    let branch_limit = body["branchLimit"].as_i64().unwrap_or(1).to_string();
-    let business_id = body["businessId"].as_str().unwrap_or("");
-    let business_name = body["businessName"].as_str().unwrap_or("");
+    let cfg = firestore::firebase_config()?;
+    let client = firestore::build_client(15)?;
+    let session = firestore::get_valid_cloud_session(&database.0, &client, &cfg).await?;
+    let (resolved_hash, fields) = resolve_remote_licence_doc(
+        &client,
+        &cfg,
+        &session,
+        &licence_key_hash,
+        &business_user_id,
+    )
+    .await?;
+    let (licence_active, licence_status, licence_message) = evaluate_licence_fields(&fields);
 
     {
         let connection = database.0.lock().map_err(|_| "Local database is busy".to_string())?;
-        write_sync_value(&connection, "licence_id", licence_id)?;
-        write_sync_value(&connection, "licence_status", &licence_status)?;
-        write_sync_value(&connection, "licence_plan", plan)?;
-        write_sync_value(&connection, "licence_expires_at", expires_at)?;
-        write_sync_value(&connection, "licence_device_limit", &device_limit)?;
-        write_sync_value(&connection, "licence_branch_limit", &branch_limit)?;
-        write_sync_value(&connection, "business_id", business_id)?;
-        write_sync_value(&connection, "business_name", business_name)?;
+        cache_licence_fields(&connection, &fields, &resolved_hash, &licence_status)?;
     }
 
     Ok(DeviceSyncStatus {
-        paired: true,
+        paired,
         owner_device: owner,
         licence_active,
         licence_status,
@@ -2154,50 +2757,131 @@ async fn generate_desktop_pairing_code(
     database: tauri::State<'_, LocalDatabase>,
     actor_staff_id: String,
 ) -> Result<PairingCodeResult, String> {
-    let (token, password_hash) = {
+    let (device_id, tenant_id, business_user_id, licence_id, licence_key_hash) = {
         let connection = database.0.lock().map_err(|_| "Local database is busy".to_string())?;
-        let token = read_sync_value(&connection, "device_token")?
-            .ok_or_else(|| "Pair this computer with the business before generating a pairing code.".to_string())?;
-        let password_hash: Option<String> = connection.query_row(
-            "SELECT a.password_hash
-             FROM staff_accounts a
-             JOIN staff_profiles p ON p.id = a.staff_profile_id
-             WHERE p.id = ?1
-               AND p.role = 'Business Owner'
-               AND p.status = 'active'
-               AND a.status = 'active'",
-            [&actor_staff_id],
-            |row| row.get(0),
-        ).optional().map_err(|e| e.to_string())?;
-        let password_hash = password_hash
-            .ok_or_else(|| "Only the signed-in Business Owner can generate pairing codes.".to_string())?;
-        (token, password_hash)
+        let tenant = read_sync_value(&connection, "tenant_id")?.unwrap_or_default();
+        if tenant.is_empty() {
+            return Err("Activate a business licence or pair this computer before generating a pairing code.".into());
+        }
+        let dev_id: String = connection
+            .query_row("SELECT value FROM app_meta WHERE key='device_id'", [], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        let is_owner_staff: Option<String> = connection
+            .query_row(
+                "SELECT p.id
+                 FROM staff_accounts a
+                 JOIN staff_profiles p ON p.id = a.staff_profile_id
+                 WHERE p.id = ?1
+                   AND p.role = 'Business Owner'
+                   AND p.status = 'active'
+                   AND a.status = 'active'",
+                [&actor_staff_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if is_owner_staff.is_none() {
+            return Err("Only the signed-in Business Owner can generate pairing codes.".into());
+        }
+        (
+            dev_id,
+            tenant,
+            read_sync_value(&connection, "business_user_id")?.unwrap_or_default(),
+            read_sync_value(&connection, "licence_id")?.unwrap_or_default(),
+            read_sync_value(&connection, "licence_key_hash")?.unwrap_or_default(),
+        )
     };
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| format!("Could not initialise the pairing service connection: {e}"))?;
-    let response = client.post(format!("{DESKTOP_API_BASE}/desktop/pairings/issue"))
-        .bearer_auth(&token)
-        .json(&serde_json::json!({
-            "actorStaffId": actor_staff_id,
-            "passwordHash": password_hash
-        }))
-        .send().await
-        .map_err(|e| format!("Could not reach the pairing service. Check the internet connection. Details: {e}"))?;
-    let status = response.status();
-    let body: serde_json::Value = response.json().await
-        .map_err(|e| format!("The cloud service returned an unreadable response: {e}"))?;
-    if !status.is_success() {
-        return Err(body.get("error").and_then(|v| v.as_str())
-            .unwrap_or("Could not generate a pairing code.").to_string());
+
+    let cfg = firestore::firebase_config()?;
+    let client = firestore::build_client(30)?;
+    let session = firestore::get_valid_cloud_session(&database.0, &client, &cfg).await?;
+    if !business_user_id.is_empty() && session.uid != business_user_id {
+        return Err("Connect the Business Owner's Google Cloud Account on this computer to generate pairing codes.".into());
     }
+
+    let (resolved_hash, lic_fields) = resolve_remote_licence_doc(
+        &client,
+        &cfg,
+        &session,
+        &licence_key_hash,
+        &session.uid,
+    )
+    .await?;
+    let (active, _, msg) = evaluate_licence_fields(&lic_fields);
+    if !active {
+        return Err(msg.unwrap_or_else(|| "An active business licence is required to pair another computer.".into()));
+    }
+    let resolved_licence_id = lic_fields
+        .get("licenceId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&licence_id)
+        .to_string();
+    let device_limit = lic_fields.get("deviceLimit").and_then(|v| v.as_i64()).unwrap_or(1);
+
+    let owner_tenant = if tenant_id.is_empty() {
+        firestore::tenant_id_for(&session.uid)
+    } else {
+        tenant_id
+    };
+    let devices = firestore::list_collection(
+        &client,
+        &cfg,
+        &session.id_token,
+        &format!("tenants/{owner_tenant}/desktop_devices"),
+        100,
+    )
+    .await?;
+    let active_devices = devices
+        .iter()
+        .filter(|d| d.fields.get("status").and_then(|v| v.as_str()) == Some("active"))
+        .count() as i64;
+    if active_devices >= device_limit {
+        return Err(format!(
+            "Your licence supports {device_limit} active computer(s) and all slots are currently used."
+        ));
+    }
+
+    let mut rand_bytes = [0u8; 4];
+    OsRng.fill_bytes(&mut rand_bytes);
+    let code_num = 10_000_000 + (u32::from_le_bytes(rand_bytes) % 90_000_000);
+    let code = code_num.to_string();
+    let code_hash = firestore::sha256_hex(&code);
+    let expires_at = firestore::plus_secs_iso_utc(600);
+
+    let mut pairing_fields = serde_json::Map::new();
+    pairing_fields.insert("id".into(), serde_json::json!(code_hash));
+    pairing_fields.insert("userId".into(), serde_json::json!(session.uid));
+    pairing_fields.insert("tenantId".into(), serde_json::json!(owner_tenant));
+    pairing_fields.insert("codeHash".into(), serde_json::json!(code_hash));
+    if !resolved_licence_id.is_empty() {
+        pairing_fields.insert("licenceId".into(), serde_json::json!(resolved_licence_id));
+    }
+    if !resolved_hash.is_empty() {
+        pairing_fields.insert("licenceKeyHash".into(), serde_json::json!(resolved_hash));
+    }
+    pairing_fields.insert("expiresAt".into(), serde_json::json!(expires_at));
+    pairing_fields.insert("claimedAt".into(), serde_json::Value::Null);
+    pairing_fields.insert("status".into(), serde_json::json!("pending"));
+    pairing_fields.insert("ownerDevice".into(), serde_json::json!(active_devices == 0));
+    pairing_fields.insert("createdByUserId".into(), serde_json::json!(session.uid));
+    pairing_fields.insert("createdByDeviceId".into(), serde_json::json!(device_id));
+
+    let mut write_obj = firestore::build_create_write(
+        &cfg,
+        &format!("desktop_pairings_global/{code_hash}"),
+        &pairing_fields,
+    );
+    if let Some(fields_map) = write_obj.pointer_mut("/update/fields").and_then(|v| v.as_object_mut()) {
+        fields_map.insert("expiresAtTs".into(), serde_json::json!({ "timestampValue": expires_at }));
+    }
+
+    firestore::commit_writes(&client, &cfg, &session.id_token, vec![write_obj]).await?;
+
     Ok(PairingCodeResult {
-        code: body.get("code").and_then(|v| v.as_str())
-            .ok_or_else(|| "The cloud service did not return a pairing code.".to_string())?.to_string(),
-        expires_at: body.get("expiresAt").and_then(|v| v.as_str())
-            .ok_or_else(|| "The cloud service did not return an expiry time.".to_string())?.to_string(),
-        owner_device: body.get("ownerDevice").and_then(|v| v.as_bool()).unwrap_or(false),
+        code,
+        expires_at,
+        owner_device: active_devices == 0,
     })
 }
 
@@ -2209,45 +2893,203 @@ async fn pair_desktop_device(
 ) -> Result<PairingResult, String> {
     let (device_id, already_paired) = {
         let connection = database.0.lock().map_err(|_| "Local database is busy".to_string())?;
-        let id: String = connection.query_row("SELECT value FROM app_meta WHERE key='device_id'", [], |row| row.get(0)).map_err(|e| e.to_string())?;
-        (id, read_sync_value(&connection, "device_token")?.is_some())
+        let id: String = connection
+            .query_row("SELECT value FROM app_meta WHERE key='device_id'", [], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        let paired = !read_sync_value(&connection, "tenant_id")?.unwrap_or_default().is_empty()
+            || read_sync_value(&connection, "device_token")?.is_some();
+        (id, paired)
     };
-    if already_paired { return Err("This computer is already paired. Use Sync now to refresh it.".into()); }
+    if already_paired {
+        return Err("This computer is already paired. Use Sync now to refresh it.".into());
+    }
     let code = pairing_code.trim();
     if code.len() != 8 || !code.chars().all(|c| c.is_ascii_digit()) {
         return Err("Enter the 8-digit code generated on an authorised computer by the Business Owner.".into());
     }
-    let client = reqwest::Client::new();
-    let response = client.post(format!("{DESKTOP_API_BASE}/desktop/pairings/claim"))
-        .json(&serde_json::json!({ "code": code, "deviceId": device_id, "deviceName": device_name.trim() }))
-        .send().await.map_err(|e| format!("Could not reach the owner portal: {e}"))?;
-    let status = response.status();
-    let body: serde_json::Value = response.json().await.map_err(|e| format!("The owner portal returned an unreadable response: {e}"))?;
-    if !status.is_success() {
-        return Err(body.get("error").and_then(|v|v.as_str()).unwrap_or("Pairing failed. Generate a fresh code and try again.").to_string());
+
+    let cfg = firestore::firebase_config()?;
+    let client = firestore::build_client(30)?;
+    let session = firestore::get_valid_cloud_session(&database.0, &client, &cfg).await?;
+
+    let code_hash = firestore::sha256_hex(code);
+    let pairing_path = format!("desktop_pairings_global/{code_hash}");
+    let pairing_doc = match firestore::get_document(&client, &cfg, &session.id_token, &pairing_path).await? {
+        firestore::GetDocResult::Found(d) => d,
+        firestore::GetDocResult::NotFound | firestore::GetDocResult::PermissionDenied(_) => {
+            return Err("Pairing code is invalid, expired, or already used. Generate a fresh code and try again.".into());
+        }
+    };
+
+    if pairing_doc.fields.get("status").and_then(|v| v.as_str()) != Some("pending") {
+        return Err("This pairing code has already been used. Generate a fresh code.".into());
     }
-    let token = body.get("deviceToken").and_then(|v|v.as_str()).ok_or_else(|| "The owner portal did not issue a device credential.".to_string())?;
-    let owner_device = body.get("ownerDevice").and_then(|v|v.as_bool()).unwrap_or(false);
-    let licence_id = body.get("licenceId").and_then(|v|v.as_str()).unwrap_or("");
-    let licence_status = body.get("licenceStatus").and_then(|v|v.as_str()).unwrap_or("active");
-    let plan = body.get("plan").and_then(|v|v.as_str()).unwrap_or("");
-    let expires_at = body.get("expiresAt").and_then(|v|v.as_str()).unwrap_or("");
-    let device_limit = body.get("deviceLimit").and_then(|v|v.as_i64()).unwrap_or(1).to_string();
-    let branch_limit = body.get("branchLimit").and_then(|v|v.as_i64()).unwrap_or(1).to_string();
-    let business_id = body.get("businessId").and_then(|v|v.as_str()).unwrap_or("");
-    let business_name = body.get("businessName").and_then(|v|v.as_str()).unwrap_or("");
+    let expires_at = pairing_doc.fields.get("expiresAt").and_then(|v| v.as_str()).unwrap_or("");
+    if !expires_at.is_empty() && firestore::is_timestamp_in_past(expires_at) {
+        return Err("This pairing code has expired. Generate a fresh code.".into());
+    }
+
+    let owner_uid = pairing_doc
+        .fields
+        .get("userId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Pairing record is missing the business owner ID.".to_string())?
+        .to_string();
+    let tenant_id = pairing_doc
+        .fields
+        .get("tenantId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| firestore::tenant_id_for(&owner_uid));
+    let owner_device = pairing_doc
+        .fields
+        .get("ownerDevice")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let licence_id = pairing_doc
+        .fields
+        .get("licenceId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let licence_key_hash = pairing_doc
+        .fields
+        .get("licenceKeyHash")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let now_iso = firestore::now_iso_utc();
+    let mut commit1_writes = Vec::new();
+    let mut pairing_update = serde_json::Map::new();
+    pairing_update.insert("status".into(), serde_json::json!("claimed"));
+    pairing_update.insert("claimedAt".into(), serde_json::json!(now_iso));
+    pairing_update.insert("claimedDeviceId".into(), serde_json::json!(device_id));
+    pairing_update.insert("claimedByUid".into(), serde_json::json!(session.uid));
+    commit1_writes.push(firestore::build_update_write(
+        &cfg,
+        &pairing_path,
+        &pairing_update,
+        pairing_doc.update_time.as_deref(),
+    ));
+
+    if session.uid != owner_uid {
+        let member_path = format!("tenants/{tenant_id}/paired_members/{}", session.uid);
+        match firestore::get_document(&client, &cfg, &session.id_token, &member_path).await? {
+            firestore::GetDocResult::Found(member_doc) => {
+                if member_doc.fields.get("status").and_then(|v| v.as_str()) == Some("revoked") {
+                    return Err("This Google account's access to the business has been revoked.".into());
+                }
+            }
+            firestore::GetDocResult::NotFound | firestore::GetDocResult::PermissionDenied(_) => {
+                let mut member_fields = serde_json::Map::new();
+                member_fields.insert("id".into(), serde_json::json!(session.uid));
+                member_fields.insert("ownerUserId".into(), serde_json::json!(owner_uid));
+                member_fields.insert("memberUid".into(), serde_json::json!(session.uid));
+                member_fields.insert("deviceId".into(), serde_json::json!(device_id));
+                member_fields.insert("pairingCodeHash".into(), serde_json::json!(code_hash));
+                member_fields.insert("status".into(), serde_json::json!("active"));
+                commit1_writes.push(firestore::build_create_write(&cfg, &member_path, &member_fields));
+            }
+        }
+    }
+
+    firestore::commit_writes(&client, &cfg, &session.id_token, commit1_writes).await?;
+
+    let safe_device_name = {
+        let trimmed = device_name.trim();
+        if trimmed.is_empty() { "Windows desktop" } else { trimmed }
+    };
+
+    let mut resolved_licence_status = if licence_id.is_empty() { "none" } else { "active" }.to_string();
+    let mut resolved_plan = String::new();
+    let mut resolved_expires_at = String::new();
+    let mut resolved_device_limit = "1".to_string();
+    let mut resolved_branch_limit = "1".to_string();
+    let mut resolved_business_id = String::new();
+    let mut resolved_business_name = String::new();
+
+    if !licence_key_hash.is_empty() && !licence_id.is_empty() {
+        if let firestore::GetDocResult::Found(lic_doc) = firestore::get_document(
+            &client,
+            &cfg,
+            &session.id_token,
+            &format!("licence_activations/{licence_key_hash}"),
+        )
+        .await?
+        {
+            let (active, status, msg) = evaluate_licence_fields(&lic_doc.fields);
+            if !active {
+                return Err(msg.unwrap_or_else(|| "The business licence is not active.".into()));
+            }
+            resolved_licence_status = status;
+            resolved_plan = lic_doc.fields.get("plan").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            resolved_expires_at = lic_doc.fields.get("expiresAt").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let device_limit = lic_doc.fields.get("deviceLimit").and_then(|v| v.as_i64()).unwrap_or(1);
+            resolved_device_limit = device_limit.to_string();
+            resolved_branch_limit = lic_doc.fields.get("branchLimit").and_then(|v| v.as_i64()).unwrap_or(1).to_string();
+            resolved_business_id = lic_doc.fields.get("businessId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            resolved_business_name = lic_doc.fields.get("businessName").and_then(|v| v.as_str()).unwrap_or("").to_string();
+
+            let existing_devices = firestore::list_collection(
+                &client,
+                &cfg,
+                &session.id_token,
+                &format!("tenants/{tenant_id}/desktop_devices"),
+                100,
+            )
+            .await?;
+            let this_exists = existing_devices.iter().any(|d| {
+                d.fields.get("deviceId").and_then(|v| v.as_str()) == Some(device_id.as_str())
+                    || d.name.ends_with(&format!("/{device_id}"))
+            });
+            let active_count = existing_devices
+                .iter()
+                .filter(|d| d.fields.get("status").and_then(|v| v.as_str()) == Some("active"))
+                .count() as i64;
+            if !this_exists && active_count >= device_limit {
+                return Err(format!(
+                    "This licence allows up to {device_limit} computer(s). Increase the device limit before pairing another computer."
+                ));
+            }
+            let device_write = device_write_for_tenant(
+                &cfg,
+                &tenant_id,
+                &owner_uid,
+                &device_id,
+                safe_device_name,
+                owner_device,
+                &licence_id,
+                &licence_key_hash,
+                &now_iso,
+                this_exists,
+            );
+            firestore::commit_writes(&client, &cfg, &session.id_token, vec![device_write]).await?;
+        }
+    }
+
     let connection = database.0.lock().map_err(|_| "Local database is busy".to_string())?;
-    write_sync_value(&connection, "device_token", token)?;
+    write_sync_value(&connection, "tenant_id", &tenant_id)?;
+    write_sync_value(&connection, "business_user_id", &owner_uid)?;
     write_sync_value(&connection, "owner_device", if owner_device { "true" } else { "false" })?;
-    write_sync_value(&connection, "licence_id", licence_id)?;
-    write_sync_value(&connection, "licence_status", licence_status)?;
-    write_sync_value(&connection, "licence_plan", plan)?;
-    write_sync_value(&connection, "licence_expires_at", expires_at)?;
-    write_sync_value(&connection, "licence_device_limit", &device_limit)?;
-    write_sync_value(&connection, "licence_branch_limit", &branch_limit)?;
-    write_sync_value(&connection, "business_id", business_id)?;
-    write_sync_value(&connection, "business_name", business_name)?;
-    connection.execute("UPDATE devices SET device_name=?1,last_seen_at=CURRENT_TIMESTAMP WHERE id=?2",params![device_name.trim(),device_id]).map_err(|e|e.to_string())?;
+    write_sync_value(&connection, "licence_id", &licence_id)?;
+    write_sync_value(&connection, "licence_key_hash", &licence_key_hash)?;
+    write_sync_value(&connection, "licence_status", &resolved_licence_status)?;
+    write_sync_value(&connection, "licence_plan", &resolved_plan)?;
+    write_sync_value(&connection, "licence_expires_at", &resolved_expires_at)?;
+    write_sync_value(&connection, "licence_device_limit", &resolved_device_limit)?;
+    write_sync_value(&connection, "licence_branch_limit", &resolved_branch_limit)?;
+    write_sync_value(&connection, "business_id", &resolved_business_id)?;
+    write_sync_value(&connection, "business_name", &resolved_business_name)?;
+    connection
+        .execute(
+            "UPDATE devices SET device_name=?1,last_seen_at=CURRENT_TIMESTAMP WHERE id=?2",
+            params![safe_device_name, device_id],
+        )
+        .map_err(|e| e.to_string())?;
+
     Ok(PairingResult { device_id, owner_device })
 }
 
@@ -2525,189 +3367,478 @@ fn apply_remote_snapshot(connection: &mut Connection, snapshot: &serde_json::Val
     Ok(())
 }
 
-#[tauri::command]
-async fn bootstrap_desktop_workspace(database: tauri::State<'_, LocalDatabase>) -> Result<SyncResult, String> {
-    let token = {
-        let connection=database.0.lock().map_err(|_|"Local database is busy".to_string())?;
-        read_sync_value(&connection,"device_token")?.ok_or_else(||"Pair this computer with the online owner portal first.".to_string())?
+fn merge_append_only_rows_by_id(
+    target_array: &mut Vec<serde_json::Value>,
+    incoming_rows: &[serde_json::Value],
+) {
+    let mut existing_ids: HashSet<String> = target_array
+        .iter()
+        .filter_map(|row| row.get("id").and_then(|v| v.as_str()).map(str::to_string))
+        .collect();
+    for row in incoming_rows {
+        if let Some(id) = row.get("id").and_then(|v| v.as_str()) {
+            if !id.is_empty() && existing_ids.insert(id.to_string()) {
+                target_array.push(row.clone());
+            }
+        }
+    }
+}
+
+fn merge_staff_records_into_snapshot(
+    snapshot: &mut serde_json::Value,
+    pending_passwords: &[serde_json::Value],
+    actor_staff_id: &str,
+    owner: bool,
+) -> Result<(), String> {
+    if pending_passwords.is_empty() {
+        return Ok(());
+    }
+    let Some(staff_arr) = snapshot.get_mut("staff").and_then(|v| v.as_array_mut()) else {
+        return Ok(());
     };
-    let response=reqwest::Client::new()
-        .get(format!("{DESKTOP_API_BASE}/desktop/sync/pull"))
-        .bearer_auth(&token)
-        .send().await
-        .map_err(|e|format!("Could not download the initial business workspace: {e}"))?;
-    let status=response.status();
-    let body:serde_json::Value=response.json().await.map_err(|e|e.to_string())?;
-    if !status.is_success(){return Err(body["error"].as_str().unwrap_or("Initial business download failed.").to_string());}
-    let remote=body.get("snapshot").filter(|v|!v.is_null()).ok_or_else(||"The Business Owner computer has not uploaded the initial business workspace yet.".to_string())?;
-    let updated_at=body["updatedAt"].as_str().unwrap_or("").to_string();
-    let branches=remote["branches"].as_array().map(|x|x.len()).unwrap_or(0);
-    let staff=remote["staff"].as_array().map(|x|x.len()).unwrap_or(0);
-    let mut connection=database.0.lock().map_err(|_|"Local database is busy".to_string())?;
-    apply_remote_snapshot(&mut connection,remote)?;
-    write_sync_value(&connection,"last_sync_at",&updated_at)?;
-    Ok(SyncResult{owner_device:false,updated_at,branches,staff})
+    for change in pending_passwords {
+        let staff_id = change.get("staffId").and_then(|v| v.as_str()).unwrap_or("");
+        let expected_hash = change.get("expectedPasswordHash").and_then(|v| v.as_str()).unwrap_or("");
+        let next_hash = change.get("passwordHash").and_then(|v| v.as_str()).unwrap_or("");
+        if staff_id.is_empty() || !next_hash.starts_with("$argon2") {
+            continue;
+        }
+        if !owner && staff_id != actor_staff_id {
+            continue;
+        }
+        if let Some(entry) = staff_arr
+            .iter_mut()
+            .find(|item| item.pointer("/profile/id").and_then(|v| v.as_str()) == Some(staff_id))
+        {
+            let current_hash = entry
+                .pointer("/account/passwordHash")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if current_hash == next_hash {
+                continue;
+            }
+            if !owner && !expected_hash.is_empty() && current_hash != expected_hash {
+                return Err("The staff password has changed on another computer. Sync this computer and try again.".into());
+            }
+            if let Some(acc) = entry.get_mut("account").and_then(|v| v.as_object_mut()) {
+                acc.insert("passwordHash".into(), serde_json::json!(next_hash));
+                acc.insert("mustChangePassword".into(), serde_json::json!(false));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn merge_staff_operational_changes_into_snapshot(
+    remote: &mut serde_json::Value,
+    local_movements: &serde_json::Value,
+    local_financial: &serde_json::Value,
+    local_customers: &[serde_json::Value],
+) {
+    if let Some(local_movs) = local_movements.as_array() {
+        if !local_movs.is_empty() {
+            if !remote.get("inventory").is_some_and(|v| v.is_object()) {
+                remote["inventory"] = serde_json::json!({});
+            }
+            let target = remote["inventory"]
+                .as_object_mut()
+                .expect("inventory object");
+            let arr = target
+                .entry("stock_movements")
+                .or_insert_with(|| serde_json::json!([]));
+            if let Some(vec) = arr.as_array_mut() {
+                merge_append_only_rows_by_id(vec, local_movs);
+            }
+        }
+    }
+
+    if let Some(local_fin_obj) = local_financial.as_object() {
+        if !remote.get("financial").is_some_and(|v| v.is_object()) {
+            remote["financial"] = serde_json::json!({});
+        }
+        let target_fin = remote["financial"].as_object_mut().expect("financial object");
+        for (table, local_val) in local_fin_obj {
+            let Some(local_rows) = local_val.as_array() else { continue };
+            let entry = target_fin
+                .entry(table.clone())
+                .or_insert_with(|| serde_json::json!([]));
+            let Some(remote_rows) = entry.as_array_mut() else { continue };
+            if table == "pos_shifts" {
+                let mut idx_by_id: HashMap<String, usize> = remote_rows
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, r)| {
+                        r.get("id").and_then(|v| v.as_str()).map(|id| (id.to_string(), idx))
+                    })
+                    .collect();
+                for row in local_rows {
+                    let Some(id) = row.get("id").and_then(|v| v.as_str()) else { continue };
+                    if let Some(&idx) = idx_by_id.get(id) {
+                        let remote_status = remote_rows[idx]
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("OPEN");
+                        let local_status = row
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("OPEN");
+                        if remote_status != "CLOSED" && local_status == "CLOSED" {
+                            remote_rows[idx] = row.clone();
+                        }
+                    } else {
+                        idx_by_id.insert(id.to_string(), remote_rows.len());
+                        remote_rows.push(row.clone());
+                    }
+                }
+            } else {
+                merge_append_only_rows_by_id(remote_rows, local_rows);
+            }
+        }
+    }
+
+    if !local_customers.is_empty() {
+        if !remote.get("customers").is_some_and(|v| v.is_array()) {
+            remote["customers"] = serde_json::json!([]);
+        }
+        if let Some(remote_customers) = remote["customers"].as_array_mut() {
+            merge_append_only_rows_by_id(remote_customers, local_customers);
+        }
+    }
 }
 
 #[tauri::command]
-async fn sync_desktop_workspace(database: tauri::State<'_, LocalDatabase>, actor_staff_id: String) -> Result<SyncResult, String> {
-    let (token, owner, actor_password_hash, pending_passwords, customers, stock_movements, financial) = {
-        let connection=database.0.lock().map_err(|_|"Local database is busy".to_string())?;
-        let token=read_sync_value(&connection,"device_token")?.ok_or_else(||"Pair this computer with the online owner portal first.".to_string())?;
-        let actor: Option<(String, String)> = connection.query_row(
-            "SELECT p.role, a.password_hash FROM staff_profiles p
-             JOIN staff_accounts a ON a.staff_profile_id=p.id
-             WHERE p.id=?1 AND p.status='active' AND a.status='active' AND a.must_change_password=0",
-            [&actor_staff_id], |row| Ok((row.get(0)?, row.get(1)?))
-        ).optional().map_err(|e| e.to_string())?;
-        let (role, actor_password_hash) = actor.ok_or_else(||"The signed-in staff account is inactive or must change its password before cloud synchronisation.".to_string())?;
+async fn bootstrap_desktop_workspace(database: tauri::State<'_, LocalDatabase>) -> Result<SyncResult, String> {
+    let tenant_id = {
+        let connection = database.0.lock().map_err(|_| "Local database is busy".to_string())?;
+        read_sync_value(&connection, "tenant_id")?
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Pair this computer or activate a licence first.".to_string())?
+    };
+
+    let cfg = firestore::firebase_config()?;
+    let client = firestore::build_client(45)?;
+    let session = firestore::get_valid_cloud_session(&database.0, &client, &cfg).await?;
+
+    let sync_doc = match firestore::get_document(
+        &client,
+        &cfg,
+        &session.id_token,
+        &format!("tenants/{tenant_id}/desktop_sync_state/current"),
+    )
+    .await?
+    {
+        firestore::GetDocResult::Found(d) => d,
+        firestore::GetDocResult::NotFound => {
+            return Err("The Business Owner computer has not uploaded the initial business workspace yet.".into());
+        }
+        firestore::GetDocResult::PermissionDenied(_) => {
+            return Err("This Google account is not authorised to access this business workspace.".into());
+        }
+    };
+
+    let remote = sync_doc
+        .fields
+        .get("snapshot")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| "The Business Owner computer has not uploaded the initial business workspace yet.".to_string())?;
+    let updated_at = sync_doc
+        .fields
+        .get("updatedAt")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .or_else(|| sync_doc.update_time.clone())
+        .unwrap_or_else(firestore::now_iso_utc);
+    let branches = remote["branches"].as_array().map(|x| x.len()).unwrap_or(0);
+    let staff = remote["staff"].as_array().map(|x| x.len()).unwrap_or(0);
+
+    let mut connection = database.0.lock().map_err(|_| "Local database is busy".to_string())?;
+    apply_remote_snapshot(&mut connection, remote)?;
+    write_sync_value(&connection, "last_sync_at", &updated_at)?;
+    Ok(SyncResult {
+        owner_device: false,
+        updated_at,
+        branches,
+        staff,
+    })
+}
+
+#[tauri::command]
+async fn sync_desktop_workspace(
+    database: tauri::State<'_, LocalDatabase>,
+    actor_staff_id: String,
+) -> Result<SyncResult, String> {
+    let (
+        device_id,
+        tenant_id,
+        business_user_id,
+        licence_key_hash,
+        owner,
+        pending_passwords,
+        customers,
+        stock_movements,
+        financial,
+    ) = {
+        let connection = database.0.lock().map_err(|_| "Local database is busy".to_string())?;
+        let tenant = read_sync_value(&connection, "tenant_id")?.unwrap_or_default();
+        if tenant.is_empty() {
+            return Err("Activate a business licence or pair this computer first.".into());
+        }
+        let dev_id: String = connection
+            .query_row("SELECT value FROM app_meta WHERE key='device_id'", [], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        let actor: Option<(String, String)> = connection
+            .query_row(
+                "SELECT p.role, a.password_hash FROM staff_profiles p
+                 JOIN staff_accounts a ON a.staff_profile_id=p.id
+                 WHERE p.id=?1 AND p.status='active' AND a.status='active' AND a.must_change_password=0",
+                [&actor_staff_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let (role, _actor_password_hash) = actor.ok_or_else(|| {
+            "The signed-in staff account is inactive or must change its password before cloud synchronisation.".to_string()
+        })?;
         let owner = role == "Business Owner";
-        let pending: Vec<serde_json::Value> = read_sync_value(&connection,"pending_password_sync")?
-            .and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
-        let customers=build_local_customer_snapshot(&connection)?;
-        let inventory=build_inventory_snapshot(&connection)?;
-        let movements=inventory.get("stock_movements").cloned().unwrap_or_else(||serde_json::json!([]));
-        let mut financial=build_financial_snapshot(&connection)?;
-        // Staff devices upload POS records plus branch-attributed manual cashbook entries.
-        // The server validates the entry's actor, business, branch and balanced journal.
+        let pending: Vec<serde_json::Value> = read_sync_value(&connection, "pending_password_sync")?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let customers = build_local_customer_snapshot(&connection)?;
+        let inventory = build_inventory_snapshot(&connection)?;
+        let movements = inventory.get("stock_movements").cloned().unwrap_or_else(|| serde_json::json!([]));
+        let mut financial = build_financial_snapshot(&connection)?;
         if !owner {
-            let allowed_cashbook_actors: std::collections::HashSet<String> = {
-                let mut statement=connection.prepare(
-                    "SELECT id FROM staff_profiles WHERE status='active' AND role<>'Business Owner' AND branch_id IS NOT NULL"
-                ).map_err(|e|e.to_string())?;
-                let rows=statement.query_map([],|row|row.get::<_,String>(0)).map_err(|e|e.to_string())?;
-                rows.collect::<Result<std::collections::HashSet<_>,_>>().map_err(|e|e.to_string())?
+            let allowed_cashbook_actors: HashSet<String> = {
+                let mut statement = connection
+                    .prepare("SELECT id FROM staff_profiles WHERE status='active' AND role<>'Business Owner' AND branch_id IS NOT NULL")
+                    .map_err(|e| e.to_string())?;
+                let rows = statement
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<Result<HashSet<_>, _>>().map_err(|e| e.to_string())?
             };
-            let mut branch_cashbook_ids=std::collections::HashSet::new();
-            if let Some(entries)=financial.get_mut("accounting_cashbook").and_then(|v|v.as_array_mut()) {
+            let mut branch_cashbook_ids = HashSet::new();
+            if let Some(entries) = financial.get_mut("accounting_cashbook").and_then(|v| v.as_array_mut()) {
                 entries.retain(|entry| {
-                    let is_branch_entry=entry.get("branch_id").and_then(|v|v.as_str()).is_some()
-                        && entry.get("actor_staff_id").and_then(|v|v.as_str())
-                            .is_some_and(|actor|allowed_cashbook_actors.contains(actor));
+                    let is_branch_entry = entry.get("branch_id").and_then(|v| v.as_str()).is_some()
+                        && entry
+                            .get("actor_staff_id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|actor| allowed_cashbook_actors.contains(actor));
                     if is_branch_entry {
-                        if let Some(id)=entry.get("id").and_then(|v|v.as_str()) { branch_cashbook_ids.insert(id.to_string()); }
+                        if let Some(id) = entry.get("id").and_then(|v| v.as_str()) {
+                            branch_cashbook_ids.insert(id.to_string());
+                        }
                     }
                     is_branch_entry
                 });
             }
-            if let Some(entries)=financial.get_mut("cashbook_entries").and_then(|v|v.as_array_mut()) {
-                entries.retain(|entry| matches!(entry.get("source_type").and_then(|v|v.as_str()), Some("POS_SALE") | Some("POS_RETURN")));
-            }
-            let mut allowed_journal_ids=std::collections::HashSet::new();
-            if let Some(entries)=financial.get_mut("journal_entries").and_then(|v|v.as_array_mut()) {
+            if let Some(entries) = financial.get_mut("cashbook_entries").and_then(|v| v.as_array_mut()) {
                 entries.retain(|entry| {
-                    let source_type=entry.get("source_type").and_then(|v|v.as_str()).unwrap_or("");
-                    let source_id=entry.get("source_id").and_then(|v|v.as_str()).unwrap_or("");
-                    let allowed=matches!(source_type,"SALE"|"RETURN")
-                        || (source_type=="CASHBOOK" && branch_cashbook_ids.contains(source_id));
+                    matches!(
+                        entry.get("source_type").and_then(|v| v.as_str()),
+                        Some("POS_SALE") | Some("POS_RETURN")
+                    )
+                });
+            }
+            let mut allowed_journal_ids = HashSet::new();
+            if let Some(entries) = financial.get_mut("journal_entries").and_then(|v| v.as_array_mut()) {
+                entries.retain(|entry| {
+                    let source_type = entry.get("source_type").and_then(|v| v.as_str()).unwrap_or("");
+                    let source_id = entry.get("source_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let allowed = matches!(source_type, "SALE" | "RETURN")
+                        || (source_type == "CASHBOOK" && branch_cashbook_ids.contains(source_id));
                     if allowed {
-                        if let Some(id)=entry.get("id").and_then(|v|v.as_str()) { allowed_journal_ids.insert(id.to_string()); }
+                        if let Some(id) = entry.get("id").and_then(|v| v.as_str()) {
+                            allowed_journal_ids.insert(id.to_string());
+                        }
                     }
                     allowed
                 });
             }
-            if let Some(lines)=financial.get_mut("journal_lines").and_then(|v|v.as_array_mut()) {
-                lines.retain(|line| line.get("journal_id").and_then(|v|v.as_str())
-                    .is_some_and(|id|allowed_journal_ids.contains(id)));
+            if let Some(lines) = financial.get_mut("journal_lines").and_then(|v| v.as_array_mut()) {
+                lines.retain(|line| {
+                    line.get("journal_id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|id| allowed_journal_ids.contains(id))
+                });
             }
         }
-        (token,owner,actor_password_hash,pending,customers,movements,financial)
+        (
+            dev_id,
+            tenant,
+            read_sync_value(&connection, "business_user_id")?.unwrap_or_default(),
+            read_sync_value(&connection, "licence_key_hash")?.unwrap_or_default(),
+            owner,
+            pending,
+            customers,
+            movements,
+            financial,
+        )
     };
-    let client=reqwest::Client::new();
 
-    // The owner must first merge staff-originated stock movements from the cloud.
-    // Only append-only movements are merged here; other owner-controlled data remains local.
-    if owner {
-        let response=client.get(format!("{DESKTOP_API_BASE}/desktop/sync/pull")).bearer_auth(&token).header("x-hrms-staff-id", &actor_staff_id).header("x-hrms-password-hash", &actor_password_hash).send().await
-            .map_err(|e|format!("Could not check for staff stock updates: {e}"))?;
-        let status=response.status();
-        let body:serde_json::Value=response.json().await.map_err(|e|e.to_string())?;
-        if !status.is_success(){return Err(body["error"].as_str().unwrap_or("Could not download staff stock updates.").to_string());}
-        if let Some(remote)=body.get("snapshot").filter(|v|!v.is_null()) {
-            let mut connection=database.0.lock().map_err(|_|"Local database is busy".to_string())?;
-            apply_remote_stock_movements(&mut connection,remote)?;
-            apply_remote_financial_records(&mut connection,remote)?;
+    let cfg = firestore::firebase_config()?;
+    let client = firestore::build_client(45)?;
+    let session = firestore::get_valid_cloud_session(&database.0, &client, &cfg).await?;
+
+    if !licence_key_hash.is_empty() {
+        if let Ok((resolved_hash, lic_fields)) = resolve_remote_licence_doc(
+            &client,
+            &cfg,
+            &session,
+            &licence_key_hash,
+            &business_user_id,
+        )
+        .await
+        {
+            let (active, lic_status, msg) = evaluate_licence_fields(&lic_fields);
+            if let Ok(connection) = database.0.lock() {
+                let _ = cache_licence_fields(&connection, &lic_fields, &resolved_hash, &lic_status);
+            }
+            if !active {
+                return Err(msg.unwrap_or_else(|| "Cloud sync blocked because the business licence is not active.".into()));
+            }
         }
     }
 
-    let mut pending_applied = pending_passwords.is_empty();
-    for change in &pending_passwords {
-        let response=client.post(format!("{DESKTOP_API_BASE}/desktop/sync/password")).bearer_auth(&token).header("x-hrms-staff-id", &actor_staff_id).header("x-hrms-password-hash", &actor_password_hash)
-            .json(change).send().await.map_err(|e|format!("Could not synchronise the staff password change: {e}"))?;
-        let status=response.status();
-        let body:serde_json::Value=response.json().await.map_err(|e|e.to_string())?;
-        if status.is_success() {
-            pending_applied = true;
-        } else if !(owner && status == reqwest::StatusCode::CONFLICT) {
-            return Err(body["error"].as_str().unwrap_or("The staff password change could not be synchronised.").to_string());
-        }
-    }
+    let sync_path = format!("tenants/{tenant_id}/desktop_sync_state/current");
+    let owner_uid_for_doc = if business_user_id.is_empty() {
+        session.uid.clone()
+    } else {
+        business_user_id.clone()
+    };
 
-    let mut push_snapshot: Option<serde_json::Value> = None;
-    if owner {
-        let snapshot = {
-            let connection=database.0.lock().map_err(|_|"Local database is busy".to_string())?;
-            build_local_snapshot(&connection)?
+    let mut final_snapshot = serde_json::Value::Null;
+    for attempt in 0..3 {
+        let remote_doc = match firestore::get_document(&client, &cfg, &session.id_token, &sync_path).await? {
+            firestore::GetDocResult::Found(d) => Some(d),
+            firestore::GetDocResult::NotFound => None,
+            firestore::GetDocResult::PermissionDenied(_) => {
+                return Err("This Google account is not authorised to sync with this business workspace.".into());
+            }
         };
-        let response=client.post(format!("{DESKTOP_API_BASE}/desktop/sync/push")).bearer_auth(&token).header("x-hrms-staff-id", &actor_staff_id).header("x-hrms-password-hash", &actor_password_hash)
-            .json(&serde_json::json!({"snapshot":snapshot})).send().await
-            .map_err(|e|format!("Could not upload this computer's changes: {e}"))?;
-        let status=response.status(); let body:serde_json::Value=response.json().await.map_err(|e|e.to_string())?;
-        if !status.is_success(){return Err(body["error"].as_str().unwrap_or("Cloud upload failed.").to_string());}
-        push_snapshot=body.get("snapshot").cloned();
-        pending_applied = true;
-    } else {
-        // Staff devices publish only append-only operational records. The server validates
-        // staff identity, branch ownership and transaction relationships; it never accepts
-        // a staff-authored replacement of the owner business snapshot.
-        let response=client.post(format!("{DESKTOP_API_BASE}/desktop/sync/inventory")).bearer_auth(&token).header("x-hrms-staff-id", &actor_staff_id).header("x-hrms-password-hash", &actor_password_hash)
-            .json(&serde_json::json!({"stockMovements":stock_movements})).send().await
-            .map_err(|e|format!("Could not upload staff stock changes: {e}"))?;
-        let status=response.status(); let body:serde_json::Value=response.json().await.map_err(|e|e.to_string())?;
-        if !status.is_success(){return Err(body["error"].as_str().unwrap_or("Staff stock changes could not be uploaded.").to_string());}
 
-        let response=client.post(format!("{DESKTOP_API_BASE}/desktop/sync/transactions")).bearer_auth(&token).header("x-hrms-staff-id", &actor_staff_id).header("x-hrms-password-hash", &actor_password_hash)
-            .json(&serde_json::json!({"financial":financial})).send().await
-            .map_err(|e|format!("Could not upload staff POS transactions: {e}"))?;
-        let status=response.status(); let body:serde_json::Value=response.json().await.map_err(|e|e.to_string())?;
-        if !status.is_success(){return Err(body["error"].as_str().unwrap_or("Staff POS transactions could not be uploaded.").to_string());}
+        let next_snapshot = if owner {
+            if let Some(ref doc) = remote_doc {
+                if let Some(remote) = doc.fields.get("snapshot").filter(|v| v.is_object()) {
+                    let mut connection = database.0.lock().map_err(|_| "Local database is busy".to_string())?;
+                    apply_remote_stock_movements(&mut connection, remote)?;
+                    apply_remote_financial_records(&mut connection, remote)?;
+                }
+            }
+            let mut local_snapshot = {
+                let connection = database.0.lock().map_err(|_| "Local database is busy".to_string())?;
+                build_local_snapshot(&connection)?
+            };
+            // Preserve remote staff password updates completed on other computers.
+            if let Some(ref doc) = remote_doc {
+                if let Some(remote_staff) = doc.fields.pointer("/snapshot/staff").and_then(|v| v.as_array()) {
+                    if let Some(local_staff) = local_snapshot.get_mut("staff").and_then(|v| v.as_array_mut()) {
+                        for local_item in local_staff.iter_mut() {
+                            let local_id = local_item.pointer("/profile/id").and_then(|v| v.as_str()).unwrap_or("");
+                            let local_must_change = local_item
+                                .pointer("/account/mustChangePassword")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            if local_must_change {
+                                if let Some(remote_item) = remote_staff.iter().find(|r| {
+                                    r.pointer("/profile/id").and_then(|v| v.as_str()) == Some(local_id)
+                                        && r.pointer("/account/mustChangePassword").and_then(|v| v.as_bool()) == Some(false)
+                                }) {
+                                    if let (Some(l_acc), Some(r_hash)) = (
+                                        local_item.get_mut("account").and_then(|v| v.as_object_mut()),
+                                        remote_item.pointer("/account/passwordHash").and_then(|v| v.as_str()),
+                                    ) {
+                                        l_acc.insert("passwordHash".into(), serde_json::json!(r_hash));
+                                        l_acc.insert("mustChangePassword".into(), serde_json::json!(false));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            merge_staff_records_into_snapshot(&mut local_snapshot, &pending_passwords, &actor_staff_id, true)?;
+            local_snapshot
+        } else {
+            let doc = remote_doc.as_ref().ok_or_else(|| {
+                "The primary owner computer has not uploaded a business snapshot yet. Sync the primary computer first.".to_string()
+            })?;
+            let mut remote_snapshot = doc
+                .fields
+                .get("snapshot")
+                .filter(|v| v.is_object())
+                .cloned()
+                .ok_or_else(|| "The primary owner computer has not uploaded a business snapshot yet.".to_string())?;
+            merge_staff_records_into_snapshot(&mut remote_snapshot, &pending_passwords, &actor_staff_id, false)?;
+            merge_staff_operational_changes_into_snapshot(
+                &mut remote_snapshot,
+                &stock_movements,
+                &financial,
+                &customers,
+            );
+            remote_snapshot
+        };
+
+        let write_req = if let Some(ref doc) = remote_doc {
+            let next_rev = doc.fields.get("revision").and_then(|v| v.as_i64()).unwrap_or(0) + 1;
+            let mut fields = serde_json::Map::new();
+            fields.insert("revision".into(), serde_json::json!(next_rev));
+            fields.insert("updatedByDeviceId".into(), serde_json::json!(device_id));
+            fields.insert("snapshot".into(), next_snapshot.clone());
+            firestore::build_update_write(&cfg, &sync_path, &fields, doc.update_time.as_deref())
+        } else {
+            let mut fields = serde_json::Map::new();
+            fields.insert("id".into(), serde_json::json!("current"));
+            fields.insert("ownerUserId".into(), serde_json::json!(owner_uid_for_doc));
+            fields.insert("revision".into(), serde_json::json!(1));
+            fields.insert("updatedByDeviceId".into(), serde_json::json!(device_id));
+            fields.insert("snapshot".into(), next_snapshot.clone());
+            firestore::build_create_write(&cfg, &sync_path, &fields)
+        };
+
+        match firestore::commit_writes(&client, &cfg, &session.id_token, vec![write_req]).await {
+            Ok(_) => {
+                final_snapshot = next_snapshot;
+                break;
+            }
+            Err(err)
+                if attempt < 2
+                    && (err.contains("ALREADY_EXISTS")
+                        || err.contains("FAILED_PRECONDITION")
+                        || err.contains("ABORTED")
+                        || err.contains("the stored version")) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(format!("Could not upload changes to Cloud Firestore: {err}")),
+        }
     }
 
-    if pending_applied && !pending_passwords.is_empty() {
-        let connection=database.0.lock().map_err(|_|"Local database is busy".to_string())?;
-        write_sync_value(&connection,"pending_password_sync","[]")?;
-    }
-    if let Some(remote) = push_snapshot {
-        let mut connection=database.0.lock().map_err(|_|"Local database is busy".to_string())?;
-        apply_remote_snapshot(&mut connection,&remote)?;
-    }
-    if !owner && !customers.is_empty() {
-        let response=client.post(format!("{DESKTOP_API_BASE}/desktop/sync/customers")).bearer_auth(&token).header("x-hrms-staff-id", &actor_staff_id).header("x-hrms-password-hash", &actor_password_hash)
-            .json(&serde_json::json!({"customers":customers})).send().await
-            .map_err(|e|format!("Could not synchronise customer records: {e}"))?;
-        let status=response.status(); let body:serde_json::Value=response.json().await.map_err(|e|e.to_string())?;
-        if !status.is_success(){return Err(body["error"].as_str().unwrap_or("Customer records could not be synchronised.").to_string());}
+    let updated_at = firestore::now_iso_utc();
+    let branches = final_snapshot["branches"].as_array().map(|x| x.len()).unwrap_or(0);
+    let staff = final_snapshot["staff"].as_array().map(|x| x.len()).unwrap_or(0);
+
+    {
+        let mut connection = database.0.lock().map_err(|_| "Local database is busy".to_string())?;
+        if !pending_passwords.is_empty() {
+            write_sync_value(&connection, "pending_password_sync", "[]")?;
+        }
+        if owner {
+            apply_remote_stock_movements(&mut connection, &final_snapshot)?;
+            apply_remote_financial_records(&mut connection, &final_snapshot)?;
+        } else {
+            apply_remote_snapshot(&mut connection, &final_snapshot)?;
+        }
+        write_sync_value(&connection, "last_sync_at", &updated_at)?;
     }
 
-    let response=client.get(format!("{DESKTOP_API_BASE}/desktop/sync/pull")).bearer_auth(&token).header("x-hrms-staff-id", &actor_staff_id).header("x-hrms-password-hash", &actor_password_hash).send().await
-        .map_err(|e|format!("Could not download the latest business data: {e}"))?;
-    let status=response.status(); let body:serde_json::Value=response.json().await.map_err(|e|e.to_string())?;
-    if !status.is_success(){return Err(body["error"].as_str().unwrap_or("Cloud download failed.").to_string());}
-    let remote=body.get("snapshot").filter(|v|!v.is_null()).ok_or_else(||"The primary owner computer has not uploaded a business snapshot yet. Sync the primary computer first.".to_string())?;
-    let updated_at=body["updatedAt"].as_str().unwrap_or("").to_string();
-    let branches=remote["branches"].as_array().map(|x|x.len()).unwrap_or(0);
-    let staff=remote["staff"].as_array().map(|x|x.len()).unwrap_or(0);
-    if owner {
-        let mut connection=database.0.lock().map_err(|_|"Local database is busy".to_string())?;
-        apply_remote_stock_movements(&mut connection,remote)?;
-        apply_remote_financial_records(&mut connection,remote)?;
-    } else {
-        let mut connection=database.0.lock().map_err(|_|"Local database is busy".to_string())?;
-        apply_remote_snapshot(&mut connection,remote)?;
-    }
-    let connection=database.0.lock().map_err(|_|"Local database is busy".to_string())?;
-    write_sync_value(&connection,"last_sync_at",&updated_at)?;
-    Ok(SyncResult{owner_device:owner,updated_at,branches,staff})
+    Ok(SyncResult {
+        owner_device: owner,
+        updated_at,
+        branches,
+        staff,
+    })
 }
 
 #[tauri::command]
@@ -3570,75 +4701,153 @@ fn get_master_catalogue_workspace(
 async fn sync_master_catalogue(
     database: tauri::State<'_, LocalDatabase>,
 ) -> Result<MasterCatalogueSyncResult, String> {
-    let token = {
+    {
         let connection = database.0.lock().map_err(|_| "Local database is busy".to_string())?;
-        read_sync_value(&connection, "device_token")?
-            .ok_or_else(|| "Pair this computer with the business before downloading the central catalogue.".to_string())?
-    };
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(45))
-        .build().map_err(|e| format!("Could not initialise the catalogue connection: {e}"))?;
-    let response = client.get(format!("{DESKTOP_API_BASE}/desktop/master-catalogue/current"))
-        .bearer_auth(&token).send().await
-        .map_err(|e| format!("Could not reach the central product catalogue. Check the internet connection. Details: {e}"))?;
-    let status = response.status();
-    let body: serde_json::Value = response.json().await
-        .map_err(|e| format!("The central catalogue returned an unreadable response: {e}"))?;
-    if !status.is_success() {
-        return Err(body.get("error").and_then(|v|v.as_str())
-            .unwrap_or("The central catalogue could not be downloaded.").to_string());
+        let tenant = read_sync_value(&connection, "tenant_id")?.unwrap_or_default();
+        if tenant.is_empty() && read_sync_value(&connection, "device_token")?.is_none() {
+            return Err("Pair this computer with the business before downloading the central catalogue.".into());
+        }
     }
-    let release = body.get("release").filter(|v| !v.is_null())
+
+    let cfg = firestore::firebase_config()?;
+    let client = firestore::build_client(45)?;
+    let session = firestore::get_valid_cloud_session(&database.0, &client, &cfg).await?;
+
+    let releases = firestore::run_field_equals_query(
+        &client,
+        &cfg,
+        &session.id_token,
+        None,
+        "master_catalogue_releases",
+        "status",
+        serde_json::json!("PUBLISHED"),
+        20,
+    )
+    .await?;
+
+    let latest_release = releases
+        .into_iter()
+        .max_by_key(|d| d.fields.get("version").and_then(|v| v.as_i64()).unwrap_or(0))
         .ok_or_else(|| "No published central catalogue release is available yet.".to_string())?;
-    let version = release.get("version").and_then(|v|v.as_i64())
+
+    let version = latest_release
+        .fields
+        .get("version")
+        .and_then(|v| v.as_i64())
+        .filter(|&v| v >= 1)
         .ok_or_else(|| "The central catalogue release has no valid version.".to_string())?;
-    let release_id = release.get("id").and_then(|v|v.as_str()).unwrap_or("").to_string();
-    let status_text = release.get("status").and_then(|v|v.as_str()).unwrap_or("PUBLISHED").to_string();
-    let published_at = release.get("publishedAt").and_then(|v|v.as_str()).map(str::to_string);
-    let items = body.get("items").and_then(|v|v.as_array())
-        .ok_or_else(|| "The central catalogue response contains no product list.".to_string())?;
-    if version < 1 || items.is_empty() || items.len() > 500 {
+    let release_id = latest_release
+        .fields
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            latest_release
+                .name
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .to_string()
+        });
+    let status_text = latest_release
+        .fields
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("PUBLISHED")
+        .to_string();
+    let published_at = latest_release
+        .fields
+        .get("publishedAt")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+
+    let mut item_docs = firestore::list_collection(
+        &client,
+        &cfg,
+        &session.id_token,
+        &format!("master_catalogue_versions/master_catalogue_v{version}/items"),
+        500,
+    )
+    .await?;
+    if item_docs.is_empty() {
+        item_docs = firestore::list_collection(
+            &client,
+            &cfg,
+            &session.id_token,
+            &format!("master_catalogue_versions/{version}/items"),
+            500,
+        )
+        .await?;
+    }
+
+    let items: Vec<serde_json::Value> = item_docs.into_iter().map(|d| d.fields).collect();
+    if items.is_empty() || items.len() > 500 {
         return Err("The central catalogue release is empty or exceeds the supported 500-product limit.".into());
     }
+
     let mut connection = database.0.lock().map_err(|_| "Local database is busy".to_string())?;
-    let synced_at: String = connection.query_row(
-        "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |row| row.get(0)
-    ).map_err(|e| e.to_string())?;
+    let synced_at: String = connection
+        .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |row| row.get(0))
+        .map_err(|e| e.to_string())?;
     let tx = connection.transaction().map_err(|e| e.to_string())?;
     tx.execute(
         "INSERT INTO master_catalogue_releases(version,release_id,status,item_count,published_at,synced_at)
          VALUES(?1,?2,?3,?4,?5,?6)
          ON CONFLICT(version) DO UPDATE SET release_id=excluded.release_id,status=excluded.status,
          item_count=excluded.item_count,published_at=excluded.published_at,synced_at=excluded.synced_at",
-        params![version,release_id,status_text,items.len() as i64,published_at,synced_at]
-    ).map_err(|e| e.to_string())?;
+        params![version, release_id, status_text, items.len() as i64, published_at, synced_at],
+    )
+    .map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM master_catalogue_items WHERE release_version=?1", [version])
         .map_err(|e| e.to_string())?;
-    for item in items {
-        let id = item.get("id").and_then(|v|v.as_str()).filter(|v|!v.is_empty())
-            .map(str::to_string).unwrap_or_else(||Uuid::new_v4().to_string());
-        let category = item.get("category").and_then(|v|v.as_str()).unwrap_or("").trim();
-        let name = item.get("name").and_then(|v|v.as_str()).unwrap_or("").trim();
-        let sku = item.get("sku").and_then(|v|v.as_str()).unwrap_or("").trim();
-        let stock_unit = item.get("stockUnit").and_then(|v|v.as_str()).unwrap_or("").trim();
+    for item in &items {
+        let id = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let category = item.get("category").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let sku = item.get("sku").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let stock_unit = item.get("stockUnit").and_then(|v| v.as_str()).unwrap_or("").trim();
         if category.is_empty() || name.is_empty() || sku.is_empty() || stock_unit.is_empty() {
             return Err("The central catalogue contains a product with missing required fields. The local cache was not changed.".into());
         }
-        let optional = |key: &str| item.get(key).and_then(|v|v.as_str()).map(str::to_string);
-        let factor = item.get("conversionFactor").and_then(|v|v.as_f64()).unwrap_or(1.0);
+        let optional = |key: &str| item.get(key).and_then(|v| v.as_str()).map(str::to_string);
+        let factor = item.get("conversionFactor").and_then(|v| v.as_f64()).unwrap_or(1.0);
         if !factor.is_finite() || factor <= 0.0 {
             return Err(format!("The central catalogue has an invalid purchase conversion for SKU {sku}."));
         }
         tx.execute(
             "INSERT INTO master_catalogue_items(id,release_version,category,product_family,name,specification,brand,sku,barcode,stock_unit,purchase_unit,conversion_factor,description)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-            params![id,version,category,optional("productFamily"),name,optional("specification"),optional("brand"),sku,optional("barcode"),stock_unit,optional("purchaseUnit"),factor,optional("description")]
-        ).map_err(|e| format!("Could not cache master catalogue SKU {sku}: {e}"))?;
+            params![
+                id,
+                version,
+                category,
+                optional("productFamily"),
+                name,
+                optional("specification"),
+                optional("brand"),
+                sku,
+                optional("barcode"),
+                stock_unit,
+                optional("purchaseUnit"),
+                factor,
+                optional("description")
+            ],
+        )
+        .map_err(|e| format!("Could not cache master catalogue SKU {sku}: {e}"))?;
     }
     write_sync_value(&tx, "master_catalogue_version", &version.to_string())?;
     write_sync_value(&tx, "master_catalogue_synced_at", &synced_at)?;
     tx.commit().map_err(|e| e.to_string())?;
-    Ok(MasterCatalogueSyncResult { version, item_count: items.len(), synced_at })
+    Ok(MasterCatalogueSyncResult {
+        version,
+        item_count: items.len(),
+        synced_at,
+    })
 }
 
 #[tauri::command]
@@ -4112,6 +5321,7 @@ pub fn run() {
             let connection = Connection::open(path).map_err(std::io::Error::other)?;
             initialize_schema(&connection).map_err(std::io::Error::other)?;
             app.manage(LocalDatabase(Mutex::new(connection)));
+            app.manage(CloudConnectState(AtomicU64::new(0)));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -4126,6 +5336,10 @@ pub fn run() {
             create_staff,
             list_devices,
             change_staff_password,
+            get_cloud_connection_status,
+            start_desktop_google_connect,
+            complete_desktop_cloud_connect,
+            disconnect_desktop_cloud_account,
             get_device_sync_status,
             refresh_desktop_licence_status,
             activate_desktop_licence,

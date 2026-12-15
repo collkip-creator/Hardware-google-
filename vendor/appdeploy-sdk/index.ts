@@ -1,10 +1,13 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { initializeApp, getApps, getApp } from 'firebase-admin/app';
+import { getAuth } from 'firebase-admin/auth';
 
 export interface AppDeployUser {
   userId: string;
   email: string;
+  emailVerified?: boolean;
   name?: string;
 }
 
@@ -28,7 +31,9 @@ export interface SdkResponse {
   body: unknown;
 }
 
-export type RouteHandler = (ctx: RouteContext) => Promise<SdkResponse | unknown> | SdkResponse | unknown;
+export type RouteHandler = (
+  ctx: RouteContext
+) => Promise<SdkResponse | unknown> | SdkResponse | unknown;
 export type RouteMap = Record<string, RouteHandler[]>;
 
 export function router(routes: RouteMap): RouteMap {
@@ -56,11 +61,44 @@ export function requireAdminEmailAllowlist(emails: string[]): RouteHandler {
   const allowed = new Set(emails.map((e) => e.trim().toLowerCase()));
   return async (ctx: RouteContext) => {
     const email = (ctx.user?.email || '').trim().toLowerCase();
-    if (!email || !allowed.has(email)) {
+    if (!email || ctx.user?.emailVerified !== true || !allowed.has(email)) {
       return error('Forbidden: administrator access required.', 403);
     }
     return undefined;
   };
+}
+
+function loadProjectId(): string {
+  const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+  const raw = JSON.parse(fs.readFileSync(configPath, 'utf-8')) as {
+    projectId: string;
+  };
+  return raw.projectId;
+}
+
+const adminApp = getApps().length
+  ? getApp()
+  : initializeApp({ projectId: loadProjectId() });
+
+const adminAuth = getAuth(adminApp);
+
+// Verifying a Firebase ID token with verifyIdToken(token) needs no IAM role
+// and works on both Starter Tier and user-owned projects.
+export async function verifyFirebaseIdToken(
+  token: string
+): Promise<AppDeployUser | null> {
+  if (!token) return null;
+  try {
+    const decoded = await adminAuth.verifyIdToken(token);
+    return {
+      userId: decoded.uid,
+      email: decoded.email || '',
+      emailVerified: decoded.email_verified === true,
+      name: decoded.name || decoded.email || 'User',
+    };
+  } catch {
+    return null;
+  }
 }
 
 const DATA_FILE = path.resolve(process.cwd(), '.local-db.json');
@@ -118,7 +156,10 @@ export const db = {
     };
   },
 
-  async add(tableName: string, records: Record<string, unknown>[]): Promise<string[]> {
+  async add(
+    tableName: string,
+    records: Record<string, unknown>[]
+  ): Promise<string[]> {
     const rows = getTable(tableName);
     const ids: string[] = [];
     for (const rec of records) {
@@ -205,6 +246,6 @@ export const db = {
 
 export const ws = {
   async send(_connectionIds: string[], _payload: unknown): Promise<void> {
-    // WebSocket broadcast no-op in local container preview
+    // WebSocket broadcast no-op in container runtime
   },
 };

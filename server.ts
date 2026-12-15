@@ -2,7 +2,12 @@ import path from 'node:path';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import { handler } from './backend/index';
-import type { RouteContext, SdkResponse } from '@appdeploy/sdk';
+import {
+  verifyFirebaseIdToken,
+  type AppDeployUser,
+  type RouteContext,
+  type SdkResponse,
+} from '@appdeploy/sdk';
 
 const PORT = 3000;
 const HOST = '0.0.0.0';
@@ -13,6 +18,25 @@ function isSdkResponse(val: unknown): val is SdkResponse {
       typeof val === 'object' &&
       (val as SdkResponse).__appdeployResponse === true
   );
+}
+
+async function resolveRequestUser(
+  req: express.Request,
+  routePath: string
+): Promise<AppDeployUser | undefined> {
+  // Desktop routes authenticate via device bearer tokens or licence/pairing codes,
+  // not Firebase user ID tokens.
+  if (routePath.startsWith('/api/desktop/')) {
+    return undefined;
+  }
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+    const token = authHeader.slice(7).trim();
+    if (token) {
+      return (await verifyFirebaseIdToken(token)) ?? undefined;
+    }
+  }
+  return undefined;
 }
 
 async function start() {
@@ -34,18 +58,12 @@ async function start() {
     if (typeof app[method] !== 'function') continue;
 
     app[method](routePath, async (req, res) => {
-      const signedOut = req.headers['x-local-auth'] === 'signed-out';
+      const user = await resolveRequestUser(req, routePath);
       const ctx: RouteContext = {
         body: req.body,
         params: req.params as Record<string, string>,
         query: req.query as Record<string, unknown>,
-        user: signedOut
-          ? undefined
-          : {
-              userId: 'collkip_owner',
-              email: 'collkip@gmail.com',
-              name: 'Collkip Hardware Owner',
-            },
+        user,
         event: {
           headers: req.headers,
           requestContext: {
