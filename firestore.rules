@@ -608,8 +608,8 @@ service cloud.firestore {
         isAdmin() || (
           isVerifiedUser() && (
             existing().status == 'issued' ||
-            (existing().status == 'active' && (!('businessUserId' in existing()) || existing().businessUserId == null)) ||
-            (existing().businessUserId is string && (
+            (existing().status == 'active' && (!('businessUserId' in existing()) || existing().businessUserId == null || existing().businessUserId == '')) ||
+            (existing().businessUserId is string && existing().businessUserId != '' && (
               existing().businessUserId == request.auth.uid ||
               exists(/databases/$(database)/documents/tenants/$(existing().businessUserId.lower())/paired_members/$(request.auth.uid))
             ))
@@ -633,7 +633,7 @@ service cloud.firestore {
           (
             isVerifiedUser()
             && (existing().status == 'issued' || existing().status == 'active')
-            && (!('businessUserId' in existing()) || existing().businessUserId == null)
+            && (!('businessUserId' in existing()) || existing().businessUserId == null || existing().businessUserId == '')
             && incoming().status == 'active'
             && incoming().businessUserId == request.auth.uid
             && incoming().diff(existing()).affectedKeys().hasOnly([
@@ -1054,6 +1054,7 @@ service cloud.firestore {
         && isValidId(memberUid)
         && isValidPairedMember(incoming(), tenantId)
         && incoming().memberUid == memberUid
+        && incoming().status == 'active'
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && (
@@ -1081,12 +1082,16 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (isAdmin() || (isTenantOwner(tenantId) && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])));
-      allow delete: if false;
+      allow delete: if isValidId(memberUid) && (isTenantOwner(tenantId) || isAdmin());
     }
 
     match /tenants/{tenantId}/desktop_devices/{deviceId} {
-      allow get: if isValidId(deviceId) && (isTenantMember(tenantId) || isAdmin());
-      allow list: if isTenantMember(tenantId) || isAdmin();
+      allow get: if isValidId(deviceId) && (isTenantOwner(tenantId) || isAdmin() || isTenantMember(tenantId));
+      allow list: if isTenantOwner(tenantId) || isAdmin() || (
+        isVerifiedUser()
+        && isValidId(tenantId)
+        && exists(/databases/$(database)/documents/tenants/$(tenantId)/paired_members/$(request.auth.uid))
+      );
       allow create: if isTenantMember(tenantId)
         && isValidId(deviceId)
         && isValidDesktopDevice(incoming(), tenantId)
@@ -1114,8 +1119,8 @@ service cloud.firestore {
     }
 
     match /tenants/{tenantId}/desktop_sync_state/{syncId} {
-      allow get: if isValidId(syncId) && (isTenantMember(tenantId) || isAdmin());
-      allow list: if isTenantMember(tenantId) || isAdmin();
+      allow get: if isValidId(syncId) && (isTenantOwner(tenantId) || isAdmin() || isTenantMember(tenantId));
+      allow list: if isTenantOwner(tenantId) || isAdmin();
       allow create: if isTenantMember(tenantId)
         && isValidId(syncId)
         && isValidDesktopSyncState(incoming(), tenantId)

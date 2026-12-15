@@ -80,6 +80,43 @@ pub fn hex_decode(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+pub fn base64url_decode(input: &str) -> Result<Vec<u8>, String> {
+    let clean = input.trim().trim_end_matches('=');
+    let mut out = Vec::with_capacity((clean.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in clean.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            _ => return Err("Invalid base64url character in token.".into()),
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+pub fn uid_from_id_token(id_token: &str) -> Option<String> {
+    let payload_b64 = id_token.split('.').nth(1)?;
+    let raw = base64url_decode(payload_b64).ok()?;
+    let claims: Value = serde_json::from_slice(&raw).ok()?;
+    claims
+        .get("user_id")
+        .or_else(|| claims.get("sub"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 pub fn unix_now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -521,8 +558,9 @@ pub async fn get_valid_cloud_session(
 
     let now = unix_now_secs();
     if !cached_token.is_empty() && !cached_uid.is_empty() && cached_exp > now + 120 {
+        let token_uid = uid_from_id_token(&cached_token).unwrap_or_else(|| cached_uid.clone());
         return Ok(CloudAuthSession {
-            uid: cached_uid,
+            uid: token_uid,
             email: cached_email,
             name: cached_name,
             id_token: cached_token,
@@ -535,7 +573,7 @@ pub async fn get_valid_cloud_session(
     let resolved_uid = if !token_uid.is_empty() {
         token_uid
     } else {
-        cached_uid
+        uid_from_id_token(&id_token).unwrap_or(cached_uid)
     };
     let next_exp = now.saturating_add(expires_in);
     let (uid, email, name) = if resolved_uid.is_empty() || cached_email.is_empty() {
@@ -618,6 +656,21 @@ pub async fn get_document(
     Ok(GetDocResult::Found(parse_firestore_document(&body)?))
 }
 
+pub fn split_collection_path(relative_collection_path: &str) -> Result<(Option<&str>, &str), String> {
+    let trimmed = relative_collection_path.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        return Err("Collection path cannot be empty.".into());
+    }
+    match trimmed.rsplit_once('/') {
+        Some((parent, collection_id)) if !parent.is_empty() && !collection_id.is_empty() => {
+            Ok((Some(parent), collection_id))
+        }
+        Some((_, collection_id)) if !collection_id.is_empty() => Ok((None, collection_id)),
+        None => Ok((None, trimmed)),
+        _ => Err("Invalid Cloud Firestore collection path.".into()),
+    }
+}
+
 pub async fn list_collection(
     client: &reqwest::Client,
     cfg: &FirebaseConfig,
@@ -625,48 +678,49 @@ pub async fn list_collection(
     relative_collection_path: &str,
     page_size: usize,
 ) -> Result<Vec<FirestoreDocument>, String> {
-    let mut docs = Vec::new();
-    let mut page_token: Option<String> = None;
-    loop {
-        let mut url = format!(
-            "{}/{}?pageSize={}",
-            documents_base_url(cfg),
-            relative_collection_path.trim_start_matches('/'),
-            page_size
-        );
-        if let Some(ref token) = page_token {
-            url.push_str(&format!("&pageToken={token}"));
+    let (parent_relative_doc_path, collection_id) = split_collection_path(relative_collection_path)?;
+    let url = match parent_relative_doc_path {
+        Some(parent) => format!("{}/{}:runQuery", documents_base_url(cfg), parent),
+        None => format!("{}:runQuery", documents_base_url(cfg)),
+    };
+    let limit = (page_size.clamp(1, 1000)) as i64;
+    let query_body = json!({
+        "structuredQuery": {
+            "from": [{ "collectionId": collection_id }],
+            "limit": limit
         }
-        let response = client
-            .get(url)
-            .bearer_auth(id_token)
-            .send()
-            .await
-            .map_err(|e| format!("Could not query Cloud Firestore: {e}"))?;
-        let status = response.status();
-        let body: Value = response
-            .json()
-            .await
-            .map_err(|e| format!("Unreadable Cloud Firestore list response: {e}"))?;
-        if !status.is_success() {
-            let msg = body
-                .pointer("/error/message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Cloud Firestore query failed.");
-            return Err(msg.to_string());
-        }
-        if let Some(arr) = body.get("documents").and_then(|v| v.as_array()) {
-            for item in arr {
-                docs.push(parse_firestore_document(item)?);
-            }
-        }
-        page_token = body
-            .get("nextPageToken")
+    });
+    let response = client
+        .post(url)
+        .bearer_auth(id_token)
+        .json(&query_body)
+        .send()
+        .await
+        .map_err(|e| format!("Could not query Cloud Firestore: {e}"))?;
+    let status = response.status();
+    let body: Value = response
+        .json()
+        .await
+        .map_err(|e| format!("Unreadable Cloud Firestore list response: {e}"))?;
+    if !status.is_success() {
+        let msg = body
+            .pointer("/error/message")
             .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        if page_token.is_none() || docs.len() >= 1000 {
-            break;
+            .or_else(|| {
+                body.as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.pointer("/error/message"))
+                    .and_then(|v| v.as_str())
+            })
+            .unwrap_or("Cloud Firestore query failed.");
+        return Err(msg.to_string());
+    }
+    let mut docs = Vec::new();
+    if let Some(rows) = body.as_array() {
+        for row in rows {
+            if let Some(doc_val) = row.get("document") {
+                docs.push(parse_firestore_document(doc_val)?);
+            }
         }
     }
     Ok(docs)
@@ -874,5 +928,24 @@ mod tests {
         assert_eq!(parse_iso_epoch_secs(&iso), Some(1_765_000_000));
         assert!(is_timestamp_in_past("2020-01-01T00:00:00Z"));
         assert!(is_timestamp_in_future("2099-01-01T00:00:00Z"));
+    }
+
+    #[test]
+    fn collection_path_splits_parent_and_collection() {
+        assert_eq!(
+            split_collection_path("tenants/abc123/desktop_devices").unwrap(),
+            (Some("tenants/abc123"), "desktop_devices")
+        );
+        assert_eq!(
+            split_collection_path("desktop_licences_global").unwrap(),
+            (None, "desktop_licences_global")
+        );
+    }
+
+    #[test]
+    fn uid_extracted_from_jwt_payload() {
+        // {"sub":"UidOne123","user_id":"UidOne123"} -> eyJzdWIiOiJVaWRPbmUxMjMiLCJ1c2VyX2lkIjoiVWlkT25lMTIzIn0
+        let fake_jwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJVaWRPbmUxMjMiLCJ1c2VyX2lkIjoiVWlkT25lMTIzIn0.sig";
+        assert_eq!(uid_from_id_token(fake_jwt).as_deref(), Some("UidOne123"));
     }
 }

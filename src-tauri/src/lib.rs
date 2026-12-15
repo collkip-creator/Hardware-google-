@@ -2841,7 +2841,8 @@ async fn generate_desktop_pairing_code(
         &format!("tenants/{owner_tenant}/desktop_devices"),
         100,
     )
-    .await?;
+    .await
+    .map_err(|e| format!("Could not check registered computers for your account: {e}"))?;
     let active_devices = devices
         .iter()
         .filter(|d| d.fields.get("status").and_then(|v| v.as_str()) == Some("active"))
@@ -3053,7 +3054,8 @@ async fn pair_desktop_device(
                 &format!("tenants/{tenant_id}/desktop_devices"),
                 100,
             )
-            .await?;
+            .await
+            .map_err(|e| format!("Could not check registered computers for this business workspace: {e}"))?;
             let this_exists = existing_devices.iter().any(|d| {
                 d.fields.get("deviceId").and_then(|v| v.as_str()) == Some(device_id.as_str())
                     || d.name.ends_with(&format!("/{device_id}"))
@@ -3079,7 +3081,9 @@ async fn pair_desktop_device(
                 &now_iso,
                 this_exists,
             );
-            firestore::commit_writes(&client, &cfg, &session.id_token, vec![device_write]).await?;
+            firestore::commit_writes(&client, &cfg, &session.id_token, vec![device_write])
+                .await
+                .map_err(|e| format!("Could not register this computer under the paired licence: {e}"))?;
         }
     }
 
