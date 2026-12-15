@@ -247,6 +247,23 @@ function App() {
   const [desktopConnectStatus, setDesktopConnectStatus] = useState<'idle' | 'sending' | 'sent' | 'manual'>('idle');
   const [desktopConnectError, setDesktopConnectError] = useState('');
 
+  function formatApiError(err: any, fallback: string): string {
+    const apiErr = err?.response?.data?.error;
+    if (typeof apiErr === 'string' && apiErr.trim()) return apiErr;
+    const raw = typeof err?.message === 'string' ? err.message.trim() : '';
+    if (raw.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed.error === 'string' && parsed.error.trim()) {
+          return parsed.path ? `${parsed.error} (${parsed.path})` : parsed.error;
+        }
+      } catch {
+        // Not JSON
+      }
+    }
+    return raw || fallback;
+  }
+
   async function buildDesktopCloudCode(): Promise<string> {
     const payload = await auth.getDesktopConnectPayload();
     const json = JSON.stringify({ v: 1, ...payload });
@@ -370,11 +387,7 @@ function App() {
         }
       }
     } catch (e: any) {
-      setError(
-        e?.response?.data?.error ||
-          e.message ||
-          'Could not load workspace data.'
-      );
+      setError(formatApiError(e, 'Could not load workspace data.'));
     } finally {
       setLoading(false);
     }
@@ -454,7 +467,7 @@ function App() {
       setDesktopPairing(result.data);
       setNotice('A one-time Windows pairing code has been generated. It expires in 10 minutes.');
     } catch (e: any) {
-      setError(e?.response?.data?.error || e.message || 'Could not generate a Windows pairing code.');
+      setError(formatApiError(e, 'Could not generate a Windows pairing code.'));
     } finally {
       setPairingLoading(false);
     }
@@ -494,7 +507,7 @@ function App() {
       setNotice('Desktop licence issued. Copy the key now—it cannot be retrieved later.');
       await loadWorkspace();
     } catch (err: any) {
-      setError(err?.response?.data?.error || err.message || 'Could not issue desktop licence.');
+      setError(formatApiError(err, 'Could not issue desktop licence.'));
     } finally {
       setLicenceBusy(false);
     }
@@ -522,7 +535,7 @@ function App() {
       setNotice('Licence updated.');
       await loadWorkspace();
     } catch (err: any) {
-      setError(err?.response?.data?.error || err.message || 'Could not update licence.');
+      setError(formatApiError(err, 'Could not update licence.'));
     } finally {
       setLicenceBusy(false);
     }

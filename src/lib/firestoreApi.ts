@@ -452,11 +452,15 @@ export async function handleFirestoreApiRequest(
       });
 
       if (missingActivations.length > 0) {
-        const batch = writeBatch(db);
-        for (const m of missingActivations.slice(0, 400)) {
-          batch.set(doc(db, actPath, m.keyHash), m.payload);
+        try {
+          const batch = writeBatch(db);
+          for (const m of missingActivations.slice(0, 400)) {
+            batch.set(doc(db, actPath, m.keyHash), m.payload);
+          }
+          await batch.commit();
+        } catch {
+          // Do not block software-owner summary view if legacy backfill is skipped
         }
-        await batch.commit();
       }
     } catch (err) {
       handleFirestoreError(err, OperationType.LIST, path);
@@ -637,10 +641,10 @@ export async function handleFirestoreApiRequest(
           batch.set(doc(db, 'licence_activations', keyHash), {
             id: keyHash,
             licenceId,
-            businessName: current.businessName,
-            plan: current.plan,
-            deviceLimit,
-            branchLimit,
+            businessName: current.businessName || 'Hardware Business',
+            plan: current.plan || 'annual',
+            deviceLimit: Math.max(1, Math.floor(Number(deviceLimit || 1))),
+            branchLimit: Math.max(1, Math.floor(Number(branchLimit || 1))),
             startsAt: current.startsAt ?? null,
             expiresAt,
             status,

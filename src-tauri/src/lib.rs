@@ -2494,13 +2494,14 @@ async fn activate_desktop_licence(
     if !expires_at.is_empty() && firestore::is_timestamp_in_past(&expires_at) {
         return Err("This licence key has expired.".into());
     }
+    let claimable_unassigned = lic_status == "issued" || (lic_status == "active" && lic_uid.is_empty());
     if lic_status != "issued" && lic_status != "active" {
         return Err("The licence key is invalid.".into());
     }
     if lic_status == "issued" && !lic_uid.is_empty() {
         return Err("This licence key is already assigned to another business.".into());
     }
-    if lic_status == "active" && lic_uid != session.uid {
+    if lic_status == "active" && !lic_uid.is_empty() && lic_uid != session.uid {
         return Err("This licence key is already activated by a different Google account.".into());
     }
 
@@ -2511,7 +2512,8 @@ async fn activate_desktop_licence(
         &format!("tenants/{tenant_id}/desktop_devices"),
         100,
     )
-    .await?;
+    .await
+    .map_err(|e| format!("Could not check registered computers for your account: {e}"))?;
     let this_device_exists = existing_devices.iter().any(|d| {
         d.fields.get("deviceId").and_then(|v| v.as_str()) == Some(device_id.as_str())
             || d.name.ends_with(&format!("/{device_id}"))
@@ -2541,7 +2543,7 @@ async fn activate_desktop_licence(
         if trimmed.is_empty() { "Windows desktop" } else { trimmed }
     };
 
-    let mut writes = Vec::new();
+    let mut activation_writes = Vec::new();
     if replacing_existing
         && !existing_licence_key_hash.is_empty()
         && existing_licence_key_hash != key_hash
@@ -2559,7 +2561,7 @@ async fn activate_desktop_licence(
                 old_fields.insert("businessId".into(), serde_json::Value::Null);
                 old_fields.insert("replacedAt".into(), serde_json::json!(now_iso));
                 old_fields.insert("replacedByLicenceId".into(), serde_json::json!(licence_id));
-                writes.push(firestore::build_update_write(
+                activation_writes.push(firestore::build_update_write(
                     &cfg,
                     &old_path,
                     &old_fields,
@@ -2569,14 +2571,14 @@ async fn activate_desktop_licence(
         }
     }
 
-    if lic_status == "issued" {
+    if claimable_unassigned {
         let mut act_fields = serde_json::Map::new();
         act_fields.insert("status".into(), serde_json::json!("active"));
         act_fields.insert("businessUserId".into(), serde_json::json!(session.uid));
         act_fields.insert("businessId".into(), serde_json::json!(business_id));
         act_fields.insert("primaryDeviceId".into(), serde_json::json!(device_id));
         act_fields.insert("activatedAt".into(), serde_json::json!(now_iso));
-        writes.push(firestore::build_update_write(
+        activation_writes.push(firestore::build_update_write(
             &cfg,
             &act_path,
             &act_fields,
@@ -2584,7 +2586,13 @@ async fn activate_desktop_licence(
         ));
     }
 
-    writes.push(device_write_for_tenant(
+    if !activation_writes.is_empty() {
+        firestore::commit_writes(&client, &cfg, &session.id_token, activation_writes)
+            .await
+            .map_err(|e| format!("Could not claim this licence activation record: {e}"))?;
+    }
+
+    let device_write = device_write_for_tenant(
         &cfg,
         &tenant_id,
         &session.uid,
@@ -2595,9 +2603,11 @@ async fn activate_desktop_licence(
         &key_hash,
         &now_iso,
         this_device_exists,
-    ));
+    );
 
-    firestore::commit_writes(&client, &cfg, &session.id_token, writes).await?;
+    firestore::commit_writes(&client, &cfg, &session.id_token, vec![device_write])
+        .await
+        .map_err(|e| format!("Could not register this computer under your active licence: {e}"))?;
 
     {
         let connection = database.0.lock().map_err(|_| "Local database is busy".to_string())?;
@@ -2962,18 +2972,20 @@ async fn pair_desktop_device(
         .to_string();
 
     let now_iso = firestore::now_iso_utc();
-    let mut commit1_writes = Vec::new();
     let mut pairing_update = serde_json::Map::new();
     pairing_update.insert("status".into(), serde_json::json!("claimed"));
     pairing_update.insert("claimedAt".into(), serde_json::json!(now_iso));
     pairing_update.insert("claimedDeviceId".into(), serde_json::json!(device_id));
     pairing_update.insert("claimedByUid".into(), serde_json::json!(session.uid));
-    commit1_writes.push(firestore::build_update_write(
+    let claim_write = firestore::build_update_write(
         &cfg,
         &pairing_path,
         &pairing_update,
         pairing_doc.update_time.as_deref(),
-    ));
+    );
+    firestore::commit_writes(&client, &cfg, &session.id_token, vec![claim_write])
+        .await
+        .map_err(|e| format!("Could not claim this pairing code: {e}"))?;
 
     if session.uid != owner_uid {
         let member_path = format!("tenants/{tenant_id}/paired_members/{}", session.uid);
@@ -2991,12 +3003,13 @@ async fn pair_desktop_device(
                 member_fields.insert("deviceId".into(), serde_json::json!(device_id));
                 member_fields.insert("pairingCodeHash".into(), serde_json::json!(code_hash));
                 member_fields.insert("status".into(), serde_json::json!("active"));
-                commit1_writes.push(firestore::build_create_write(&cfg, &member_path, &member_fields));
+                let member_write = firestore::build_create_write(&cfg, &member_path, &member_fields);
+                firestore::commit_writes(&client, &cfg, &session.id_token, vec![member_write])
+                    .await
+                    .map_err(|e| format!("Could not authorise this Google account for the paired workspace: {e}"))?;
             }
         }
     }
-
-    firestore::commit_writes(&client, &cfg, &session.id_token, commit1_writes).await?;
 
     let safe_device_name = {
         let trimmed = device_name.trim();

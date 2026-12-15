@@ -179,6 +179,23 @@ export const DIRTY_DOZEN_CASES: DirtyDozenCase[] = [
     },
     expected: 'PERMISSION_DENIED',
   },
+  {
+    id: 'DD-15',
+    description: 'Unlicensed desktop_devices creation referencing unowned or unactivated licence key hash',
+    operation: 'create',
+    path: '/tenants/u1/desktop_devices/dev_1',
+    auth: { uid: 'u1', email: 'owner@example.com', email_verified: true },
+    payload: {
+      ownerUserId: 'u1',
+      userId: 'u1',
+      deviceId: 'dev_1',
+      deviceName: 'Windows desktop',
+      licenceId: 'lic_1',
+      licenceKeyHash: 'b'.repeat(64),
+      status: 'active',
+    },
+    expected: 'PERMISSION_DENIED',
+  },
 ];
 
 assert.ok(DIRTY_DOZEN_CASES.length >= 12, 'All Dirty Dozen cases must be defined.');

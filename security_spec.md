@@ -53,6 +53,9 @@
     Non-admin user listing all `licence_activations` documents without scoping to `businessUserId == uid`.
     -> Must fail `allow list` check with `PERMISSION_DENIED`.
 14. **Forged Paired Member Injection (`/tenants/victim_uid/paired_members/attacker_uid`)**:
-    Attacker creating a `paired_members` document without an atomic claimed pairing in `desktop_pairings_global`.
-    -> Must fail `getAfter(...)` Master Gate check with `PERMISSION_DENIED`.
+    Attacker creating a `paired_members` document without a claimed pairing in `desktop_pairings_global`.
+    -> Must fail `get(...)`/`getAfter(...)` Master Gate check with `PERMISSION_DENIED`.
+15. **Unlicensed Desktop Device Registration (`/tenants/u1/desktop_devices/dev_1`)**:
+    Verified user attempting to create a `desktop_devices` record referencing an inactive, unowned, or non-existent `licence_activations` hash.
+    -> Must fail `get(...)`/`getAfter(...)` licence ownership check with `PERMISSION_DENIED`.
 

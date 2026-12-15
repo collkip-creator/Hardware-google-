@@ -35,7 +35,7 @@ service cloud.firestore {
 
     function isAdmin() {
       return isVerifiedUser() && (
-        request.auth.token.email == 'collkip@gmail.com' ||
+        (request.auth.token.email is string && request.auth.token.email.lower() == 'collkip@gmail.com') ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }
@@ -608,6 +608,7 @@ service cloud.firestore {
         isAdmin() || (
           isVerifiedUser() && (
             existing().status == 'issued' ||
+            (existing().status == 'active' && (!('businessUserId' in existing()) || existing().businessUserId == null)) ||
             (existing().businessUserId is string && (
               existing().businessUserId == request.auth.uid ||
               exists(/databases/$(database)/documents/tenants/$(existing().businessUserId.lower())/paired_members/$(request.auth.uid))
@@ -620,7 +621,6 @@ service cloud.firestore {
         && isValidKeyHash(keyHash)
         && isValidLicenceActivation(incoming())
         && incoming().id == keyHash
-        && incoming().status == 'issued'
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidKeyHash(keyHash)
@@ -632,7 +632,7 @@ service cloud.firestore {
           isAdmin() ||
           (
             isVerifiedUser()
-            && existing().status == 'issued'
+            && (existing().status == 'issued' || existing().status == 'active')
             && (!('businessUserId' in existing()) || existing().businessUserId == null)
             && incoming().status == 'active'
             && incoming().businessUserId == request.auth.uid
@@ -1058,11 +1058,20 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           isTenantOwner(tenantId) || (
-            request.auth.uid == memberUid
-            && getAfter(/databases/$(database)/documents/desktop_pairings_global/$(incoming().pairingCodeHash)).data.status == 'claimed'
-            && getAfter(/databases/$(database)/documents/desktop_pairings_global/$(incoming().pairingCodeHash)).data.claimedByUid == request.auth.uid
-            && getAfter(/databases/$(database)/documents/desktop_pairings_global/$(incoming().pairingCodeHash)).data.tenantId == tenantId
-            && getAfter(/databases/$(database)/documents/desktop_pairings_global/$(incoming().pairingCodeHash)).data.userId == incoming().ownerUserId
+            request.auth.uid == memberUid && (
+              (
+                exists(/databases/$(database)/documents/desktop_pairings_global/$(incoming().pairingCodeHash))
+                && get(/databases/$(database)/documents/desktop_pairings_global/$(incoming().pairingCodeHash)).data.status == 'claimed'
+                && get(/databases/$(database)/documents/desktop_pairings_global/$(incoming().pairingCodeHash)).data.claimedByUid == request.auth.uid
+                && get(/databases/$(database)/documents/desktop_pairings_global/$(incoming().pairingCodeHash)).data.tenantId == tenantId
+                && get(/databases/$(database)/documents/desktop_pairings_global/$(incoming().pairingCodeHash)).data.userId == incoming().ownerUserId
+              ) || (
+                getAfter(/databases/$(database)/documents/desktop_pairings_global/$(incoming().pairingCodeHash)).data.status == 'claimed'
+                && getAfter(/databases/$(database)/documents/desktop_pairings_global/$(incoming().pairingCodeHash)).data.claimedByUid == request.auth.uid
+                && getAfter(/databases/$(database)/documents/desktop_pairings_global/$(incoming().pairingCodeHash)).data.tenantId == tenantId
+                && getAfter(/databases/$(database)/documents/desktop_pairings_global/$(incoming().pairingCodeHash)).data.userId == incoming().ownerUserId
+              )
+            )
           )
         );
       allow update: if isValidPairedMember(incoming(), tenantId)
@@ -1083,8 +1092,16 @@ service cloud.firestore {
         && isValidDesktopDevice(incoming(), tenantId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && getAfter(/databases/$(database)/documents/licence_activations/$(incoming().licenceKeyHash)).data.status == 'active'
-        && getAfter(/databases/$(database)/documents/licence_activations/$(incoming().licenceKeyHash)).data.businessUserId == incoming().ownerUserId;
+        && (
+          (
+            exists(/databases/$(database)/documents/licence_activations/$(incoming().licenceKeyHash))
+            && get(/databases/$(database)/documents/licence_activations/$(incoming().licenceKeyHash)).data.status == 'active'
+            && get(/databases/$(database)/documents/licence_activations/$(incoming().licenceKeyHash)).data.businessUserId == incoming().ownerUserId
+          ) || (
+            getAfter(/databases/$(database)/documents/licence_activations/$(incoming().licenceKeyHash)).data.status == 'active'
+            && getAfter(/databases/$(database)/documents/licence_activations/$(incoming().licenceKeyHash)).data.businessUserId == incoming().ownerUserId
+          )
+        );
       allow update: if isValidDesktopDevice(incoming(), tenantId)
         && isValidId(deviceId)
         && incoming().ownerUserId == existing().ownerUserId
